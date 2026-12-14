@@ -112,3 +112,92 @@ func TestValidateKeepaliveRulesAssignsIDs(t *testing.T) {
 		t.Fatalf("ids = %q, %q, want r1, r2", rules[0].ID, rules[1].ID)
 	}
 }
+
+// The panel now separates "pure interval", "once a day at a clock time" and
+// "interval inside a daily window". These cases lock that wire format: an old
+// rule without a mode must keep the window meaning, and a daily rule must not
+// keep a stale window that would make the scheduler skip it.
+func TestValidateKeepaliveRulesMode(t *testing.T) {
+	cases := []struct {
+		name        string
+		rule        map[string]any
+		wantMode    string
+		wantDays    int
+		wantHours   int
+		wantUntil   string
+		wantErr     bool
+	}{
+		{
+			name:      "omitted mode stays window for legacy rules",
+			rule:      map[string]any{"kind": "login", "at": "08:30", "everyDays": 2},
+			wantMode:  "window",
+			wantDays:  2,
+			wantHours: 0,
+		},
+		{
+			name:      "interval keeps days and hours",
+			rule:      map[string]any{"kind": "login", "mode": "interval", "everyDays": 1, "everyHours": 6},
+			wantMode:  "interval",
+			wantDays:  1,
+			wantHours: 6,
+		},
+		{
+			name:      "sub-day interval keeps zero days",
+			rule:      map[string]any{"kind": "play", "mode": "interval", "everyDays": 0, "everyHours": 3, "playSeconds": 60},
+			wantMode:  "interval",
+			wantDays:  0,
+			wantHours: 3,
+		},
+		{
+			name:      "daily drops the window",
+			rule:      map[string]any{"kind": "login", "mode": "daily", "at": "07:15", "until": "09:00"},
+			wantMode:  "daily",
+			wantDays:  0,
+			wantHours: 0,
+			wantUntil: "",
+		},
+		{
+			name:     "zero interval falls back to one day",
+			rule:     map[string]any{"kind": "login", "mode": "interval", "everyDays": 0, "everyHours": 0},
+			wantMode: "interval",
+			wantDays: 1,
+		},
+		{
+			name:    "unknown mode is rejected",
+			rule:    map[string]any{"kind": "login", "mode": "cron"},
+			wantErr: true,
+		},
+		{
+			name:    "hours beyond a day are rejected",
+			rule:    map[string]any{"kind": "login", "mode": "interval", "everyHours": 24},
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rules, errText := validateKeepaliveRules([]any{tc.rule})
+			if tc.wantErr {
+				if errText == "" {
+					t.Fatalf("want error, got rules %+v", rules)
+				}
+				return
+			}
+			if errText != "" {
+				t.Fatalf("unexpected error: %s", errText)
+			}
+			got := rules[0]
+			if got.Mode != tc.wantMode {
+				t.Fatalf("Mode = %q, want %q", got.Mode, tc.wantMode)
+			}
+			if got.EveryDays != tc.wantDays {
+				t.Fatalf("EveryDays = %d, want %d", got.EveryDays, tc.wantDays)
+			}
+			if got.EveryHours != tc.wantHours {
+				t.Fatalf("EveryHours = %d, want %d", got.EveryHours, tc.wantHours)
+			}
+			if got.Until != tc.wantUntil {
+				t.Fatalf("Until = %q, want %q", got.Until, tc.wantUntil)
+			}
+		})
+	}
+}

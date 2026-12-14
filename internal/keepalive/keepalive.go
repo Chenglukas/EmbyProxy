@@ -222,23 +222,27 @@ func StateKey(node, ruleID string) string {
 
 // ShouldRun reports whether a rule is due at now.
 //
-// Two independent conditions must hold: the rule's interval has elapsed since
-// the last run (EveryDays), and now falls inside the rule's execution window.
+// What counts depends on rule.Mode:
+//
+//	window   — the interval (EveryDays + EveryHours) must have elapsed AND now
+//	           must fall inside the daily [At, Until] window;
+//	interval — only the interval matters, the clock is ignored;
+//	daily    — once per calendar day, at the first tick after At.
+//
 // The window is [At, Until] in local time; an empty Until means "any time after
 // At today", and Until earlier than At means the window crosses midnight, so a
 // nightly 23:00-03:00 keepalive is a single rule instead of two.
 func ShouldRun(now time.Time, rule storage.KeepaliveRule, st storage.KeepaliveRuleState) bool {
-	every := rule.EveryDays
-	if every <= 0 {
-		every = 1
+	mode := storage.KeepaliveScheduleMode(rule.Mode)
+	if mode == storage.KeepaliveModeDaily {
+		return dailyDue(now, rule, st)
 	}
 	if st.LastRunTS > 0 {
 		elapsed := now.Sub(time.UnixMilli(st.LastRunTS))
-		wait := time.Duration(every) * 24 * time.Hour
+		wait := intervalWait(rule)
 		// A failed or skipped run must not consume the whole interval: with a
 		// 30-day rule one transient timeout used to silence the rule for a month,
-		// which looked like "the keepalive never works". Retry soon instead, and
-		// only inside the configured window.
+		// which looked like "the keepalive never works". Retry soon instead.
 		switch st.LastStatus {
 		case StatusFailed:
 			wait = failureRetryInterval
@@ -249,7 +253,55 @@ func ShouldRun(now time.Time, rule storage.KeepaliveRule, st storage.KeepaliveRu
 			return false
 		}
 	}
+	if mode == storage.KeepaliveModeInterval {
+		return true
+	}
 	return inWindow(now, rule.At, rule.Until)
+}
+
+// intervalWait turns EveryDays + EveryHours into a duration. A rule that sets
+// neither is a daily rule; anything below one hour is clamped up to one hour so
+// a stray 0 cannot turn the scheduler into a busy loop.
+func intervalWait(rule storage.KeepaliveRule) time.Duration {
+	days := rule.EveryDays
+	if days < 0 {
+		days = 0
+	}
+	hours := rule.EveryHours
+	if hours < 0 {
+		hours = 0
+	}
+	wait := time.Duration(days)*24*time.Hour + time.Duration(hours)*time.Hour
+	if wait < time.Hour {
+		wait = 24 * time.Hour
+	}
+	return wait
+}
+
+// dailyDue reports whether a "every day at At" rule still owes today's run.
+// Comparing against today's At (instead of "24h since the last run") keeps the
+// run on its wall-clock slot even after the process was down for a while.
+func dailyDue(now time.Time, rule storage.KeepaliveRule, st storage.KeepaliveRuleState) bool {
+	hour, minute := parseAt(rule.At)
+	target := time.Date(now.Year(), now.Month(), now.Day(), hour, minute, 0, 0, now.Location())
+	if now.Before(target) {
+		return false
+	}
+	if st.LastRunTS <= 0 {
+		return true
+	}
+	last := time.UnixMilli(st.LastRunTS)
+	if last.After(now) {
+		return false
+	}
+	// Retry a broken run quickly instead of waiting for tomorrow's slot.
+	switch st.LastStatus {
+	case StatusFailed:
+		return now.Sub(last) >= failureRetryInterval
+	case StatusSkipped:
+		return now.Sub(last) >= skipRetryInterval
+	}
+	return last.Before(target)
 }
 
 // inWindow reports whether now sits inside the daily execution window.

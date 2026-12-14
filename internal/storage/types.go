@@ -50,14 +50,25 @@ const (
 // Sites differ: some only need a login, some require a play session of a minimum
 // length, and some want a plain check-in request.
 type KeepaliveRule struct {
-	ID        string `json:"id"`
-	Kind      string `json:"kind"` // login | play | checkin
-	Enabled   bool   `json:"enabled"`
-	EveryDays int    `json:"everyDays"` // 0 or 1 = every day
-	At        string `json:"at"`        // HH:MM, start of the execution window
-	// Until closes the execution window (HH:MM, local time). Empty means "any
-	// time after At on the current day". Until < At means the window crosses
-	// midnight (23:00-03:00), which is how a night-time keepalive is written.
+	ID      string `json:"id"`
+	Kind    string `json:"kind"` // login | play | checkin
+	Enabled bool   `json:"enabled"`
+	// Mode says how the interval and the time fields are read:
+	//   window (default) — run once the EveryDays/EveryHours interval elapsed,
+	//                      but only inside the daily [At, Until] window;
+	//   interval         — pure interval, no daily window at all;
+	//   daily            — once a day at At, Until is ignored.
+	// Empty means "window", which is what rules stored before Mode existed had.
+	Mode string `json:"mode,omitempty"`
+	// EveryDays + EveryHours build the interval of window/interval rules.
+	// 0 days with 1+ hours is a sub-day cadence, 0 + 0 means "once a day".
+	EveryDays  int    `json:"everyDays"`
+	EveryHours int    `json:"everyHours,omitempty"`
+	At         string `json:"at"` // HH:MM
+	// Until closes the daily execution window (HH:MM, local time). Empty means
+	// "any time after At on the current day". Until < At means the window
+	// crosses midnight (23:00-03:00), which is how a night-time keepalive is
+	// written. Only the window mode reads it.
 	Until string `json:"until,omitempty"`
 	// play
 	PlaySeconds int    `json:"playSeconds,omitempty"`
@@ -74,6 +85,28 @@ const (
 	KeepaliveKindPlay    = "play"
 	KeepaliveKindCheckin = "checkin"
 )
+
+// Keepalive schedule modes (KeepaliveRule.Mode).
+const (
+	// KeepaliveModeInterval runs every EveryDays+EveryHours, ignoring the clock.
+	KeepaliveModeInterval = "interval"
+	// KeepaliveModeDaily runs once a day at At.
+	KeepaliveModeDaily = "daily"
+	// KeepaliveModeWindow runs every EveryDays+EveryHours, but only inside the
+	// daily [At, Until] window. This is the legacy behaviour and the default.
+	KeepaliveModeWindow = "window"
+)
+
+// KeepaliveScheduleMode normalizes an unknown/empty mode to "window", so old
+// rules keep their meaning and the scheduler never has to guess twice.
+func KeepaliveScheduleMode(mode string) string {
+	switch mode {
+	case KeepaliveModeInterval, KeepaliveModeDaily, KeepaliveModeWindow:
+		return mode
+	default:
+		return KeepaliveModeWindow
+	}
+}
 
 type TGConfig struct {
 	Enabled bool   `json:"enabled"`

@@ -330,7 +330,9 @@ func validateKeepaliveRules(value any) ([]storage.KeepaliveRule, string) {
 			ID:            truncate(strings.TrimSpace(asString(raw["id"])), 32),
 			Kind:          strings.ToLower(strings.TrimSpace(asString(raw["kind"]))),
 			Enabled:       ToBool(raw["enabled"]),
+			Mode:          strings.ToLower(strings.TrimSpace(asString(raw["mode"]))),
 			EveryDays:     intValue(raw["everyDays"]),
+			EveryHours:    intValue(raw["everyHours"]),
 			At:            strings.TrimSpace(asString(raw["at"])),
 			Until:         strings.TrimSpace(asString(raw["until"])),
 			PlaySeconds:   intValue(raw["playSeconds"]),
@@ -354,6 +356,15 @@ func validateKeepaliveRules(value any) ([]storage.KeepaliveRule, string) {
 			return nil, fmt.Sprintf("第 %d 条保号规则的时间不合法", i+1)
 		}
 		rule.At = at
+		switch rule.Mode {
+		case "":
+			// Rules written before Mode existed carried an interval plus an
+			// optional daily window, which is exactly what "window" means.
+			rule.Mode = storage.KeepaliveModeWindow
+		case storage.KeepaliveModeInterval, storage.KeepaliveModeDaily, storage.KeepaliveModeWindow:
+		default:
+			return nil, fmt.Sprintf("第 %d 条保号规则的执行方式只能是 interval / daily / window", i+1)
+		}
 		if rule.Until != "" {
 			until, untilErr := normalizeKeepaliveAt(rule.Until)
 			if untilErr != "" {
@@ -366,8 +377,19 @@ func validateKeepaliveRules(value any) ([]storage.KeepaliveRule, string) {
 				rule.Until = ""
 			}
 		}
+		if rule.Mode == storage.KeepaliveModeDaily {
+			// "Every day at At" has no window to close.
+			rule.Until = ""
+		}
 		if rule.EveryDays < 0 || rule.EveryDays > 365 {
 			return nil, fmt.Sprintf("第 %d 条保号规则的间隔天数不合法（0~365）", i+1)
+		}
+		if rule.EveryHours < 0 || rule.EveryHours > 23 {
+			return nil, fmt.Sprintf("第 %d 条保号规则的间隔小时不合法（0~23）", i+1)
+		}
+		if rule.Mode != storage.KeepaliveModeDaily && rule.EveryDays == 0 && rule.EveryHours == 0 {
+			// "Every 0 days 0 hours" would be a busy loop; fall back to daily.
+			rule.EveryDays = 1
 		}
 		switch rule.Kind {
 		case storage.KeepaliveKindLogin:

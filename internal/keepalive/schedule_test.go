@@ -159,3 +159,72 @@ func TestShouldRunWindowAcrossMidnight(t *testing.T) {
 		}
 	}
 }
+
+// An "interval" rule ignores the clock entirely: the user asked for "every 6
+// hours", not "every 6 hours but only after 03:00".
+func TestShouldRunPureIntervalIgnoresWindow(t *testing.T) {
+	rule := storage.KeepaliveRule{Mode: storage.KeepaliveModeInterval, EveryDays: 0, EveryHours: 6, At: "03:00", Until: "04:00"}
+	ran := at(2026, 3, 10, 2, 0)
+	st := storage.KeepaliveRuleState{LastRunTS: ran.UnixMilli(), LastStatus: StatusOK}
+
+	if ShouldRun(at(2026, 3, 10, 7, 59), rule, st) {
+		t.Fatal("must wait the full 6 hours")
+	}
+	if !ShouldRun(at(2026, 3, 10, 8, 0), rule, st) {
+		t.Fatal("6 hours after the last run it is due, even outside At-Until")
+	}
+	if !ShouldRun(at(2026, 3, 10, 15, 30), rule, st) {
+		t.Fatal("a window that ends at 04:00 must not gate an interval rule")
+	}
+}
+
+// Days and hours add up: "every 2 days 12 hours" is 60 hours, which is neither
+// "every 2 days" nor "every 3 days".
+func TestShouldRunIntervalDaysPlusHours(t *testing.T) {
+	rule := storage.KeepaliveRule{Mode: storage.KeepaliveModeInterval, EveryDays: 2, EveryHours: 12}
+	ran := at(2026, 3, 10, 0, 0)
+	st := storage.KeepaliveRuleState{LastRunTS: ran.UnixMilli(), LastStatus: StatusOK}
+
+	if ShouldRun(ran.Add(48 * time.Hour), rule, st) {
+		t.Fatal("48h is short of a 2d12h interval")
+	}
+	if !ShouldRun(ran.Add(60*time.Hour+time.Minute), rule, st) {
+		t.Fatal("60h must trigger the 2d12h interval")
+	}
+}
+
+// A daily rule fires on its wall-clock slot even when the process was down over
+// the slot, instead of drifting with the last-run timestamp.
+func TestShouldRunDailyFiresOnItsSlotAfterDowntime(t *testing.T) {
+	rule := storage.KeepaliveRule{Mode: storage.KeepaliveModeDaily, At: "07:15"}
+	yesterday := storage.KeepaliveRuleState{LastRunTS: at(2026, 3, 9, 7, 15).UnixMilli(), LastStatus: StatusOK}
+
+	if ShouldRun(at(2026, 3, 10, 7, 14), rule, yesterday) {
+		t.Fatal("must not run before today's At")
+	}
+	if !ShouldRun(at(2026, 3, 10, 7, 15), rule, yesterday) {
+		t.Fatal("must run at today's At")
+	}
+	today := storage.KeepaliveRuleState{LastRunTS: at(2026, 3, 10, 7, 15).UnixMilli(), LastStatus: StatusOK}
+	if ShouldRun(at(2026, 3, 10, 23, 30), rule, today) {
+		t.Fatal("must not repeat later the same day")
+	}
+	// Downtime: the box was off at 07:15 and came back at 11:00.
+	if !ShouldRun(at(2026, 3, 10, 11, 0), rule, yesterday) {
+		t.Fatal("a missed slot must still run once the box is back")
+	}
+}
+
+// A daily rule that failed retries soon instead of waiting for tomorrow.
+func TestShouldRunDailyRetriesFailure(t *testing.T) {
+	rule := storage.KeepaliveRule{Mode: storage.KeepaliveModeDaily, At: "07:00"}
+	failed := at(2026, 3, 10, 7, 0)
+	st := storage.KeepaliveRuleState{LastRunTS: failed.UnixMilli(), LastStatus: StatusFailed}
+
+	if ShouldRun(failed.Add(time.Minute), rule, st) {
+		t.Fatal("must not hammer the next tick")
+	}
+	if !ShouldRun(failed.Add(failureRetryInterval+time.Minute), rule, st) {
+		t.Fatal("must retry after the failure backoff")
+	}
+}

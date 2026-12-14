@@ -96,8 +96,13 @@ b, strong { font-weight: 600; }
 .btn-primary { color: var(--accent); border-color: #cfdcd3; }
 .btn-primary:hover { background: var(--accent-soft); border-color: #bccfc2; }
 
+/* Text-like fields. `input:not([type])` is load-bearing, not cosmetic: an
+   <input> without a type attribute IS a text field, but `input[type=text]`
+   does not match it, so such a field kept the UA look and turned into an OS
+   widget on hover/focus (dark inset border, green ring) while its neighbours
+   stayed flat. */
 input[type=text], input[type=password], input[type=number], input[type=time],
-input[type=search], select, textarea {
+input[type=search], input:not([type]), select, textarea {
   font: inherit;
   font-size: 13px;
   color: var(--ink);
@@ -1151,6 +1156,10 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
 .ka-rule-line .ka-prefix { font-size: 11.5px; color: var(--ink-3); }
 .ka-rule-line .ka-until-hint { font-size: 10.5px; color: var(--ink-3); flex: none; white-space: nowrap; }
 .ka-rule-empty-note { font-size: 11.5px; color: var(--ink-3); }
+/* 执行方式：间隔与时钟分开选，选完只显示真正需要的输入框 */
+.ka-rule-line .ka-mode { width: 108px; flex: none; padding-right: 20px; font-size: 12px; }
+.ka-rule-line .ka-every-wrap .ka-every,
+.ka-rule-line .ka-every-wrap .ka-everyh { width: 46px; padding: 5px 4px; text-align: center; flex: none; }
 
 /* 账号连通测试 */
 .ka-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
@@ -1570,7 +1579,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
           <input type="password" id="f-keepalivePass" placeholder="上游 Emby 密码" autocomplete="new-password"/>
         </div>
         <div class="form-full keepalive-block">
-          <div class="form-hint">「每 N 天」是执行间隔：到达间隔后再进入下面的时段执行。结束时间留空表示从开始时间起一直有效；结束早于开始时按跨夜处理。</div>
+          <div class="form-hint">执行方式决定怎么读时间：「按间隔」= 每隔 N 天 M 小时跑一次，不看时钟；「每天定时」= 固定在某个时刻跑一次；「间隔 + 时段」= 间隔到了，还得落在时段内才跑（结束时间留空表示从开始时间起一直有效，结束早于开始按跨夜处理）。</div>
           <div class="ka-list" id="keepaliveRules"><div class="ka-rule-empty">尚未添加规则</div></div>
           <div class="ka-toolbar">
             <button type="button" class="btn btn-sm" onclick="addKeepaliveRule()">添加规则</button>
@@ -1626,11 +1635,11 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
     <div class="sync-target-form">
       <div class="form-group">
         <label for="sync-target-name">名称</label>
-        <input id="sync-target-name" maxlength="32" placeholder="例如：备用实例"/>
+        <input id="sync-target-name" type="text" maxlength="32" placeholder="例如：备用实例"/>
       </div>
       <div class="form-group">
         <label for="sync-target-url">地址</label>
-        <input id="sync-target-url" placeholder="https://proxy.example.com"/>
+        <input id="sync-target-url" type="text" placeholder="https://proxy.example.com"/>
       </div>
       <div class="form-group">
         <label for="sync-target-token">ADMIN_TOKEN</label>
@@ -1718,11 +1727,11 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
               <div class="tg-row">
                 <div class="form-group">
                   <label for="cfg-emosProxyId">EMOS Proxy ID</label>
-                  <input id="cfg-emosProxyId" placeholder="proxy-id"/>
+                  <input id="cfg-emosProxyId" type="text" placeholder="proxy-id"/>
                 </div>
                 <div class="form-group">
                   <label for="cfg-emosProxyName">EMOS Proxy Name</label>
-                  <input id="cfg-emosProxyName" placeholder="proxy-name"/>
+                  <input id="cfg-emosProxyName" type="text" placeholder="proxy-name"/>
                 </div>
               </div>
             </div>
@@ -1948,7 +1957,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
               </div>
               <div class="form-group">
                 <label for="cfg-trafficCaptureFile">记录位置</label>
-                <input id="cfg-trafficCaptureFile" placeholder="./data/traffic-captures.jsonl"/>
+                <input id="cfg-trafficCaptureFile" type="text" placeholder="./data/traffic-captures.jsonl"/>
                 <div class="form-hint">写入 JSONL 文件；开启后会原样保存请求与响应内容</div>
               </div>
               <div class="cache-ops">
@@ -2970,7 +2979,9 @@ function fillNodeForm(n) {
     id: String(r.id || ''),
     kind: normalizeKeepaliveKind(r.kind),
     enabled: r.enabled !== false,
-    everyDays: Number(r.everyDays || 1) || 1,
+    mode: normalizeKeepaliveMode(r.mode),
+    everyDays: Math.max(0, Number(r.everyDays || 0)),
+    everyHours: Math.max(0, Number(r.everyHours || 0)),
     at: r.at || '08:30',
     until: r.until || '',
     playSeconds: Number(r.playSeconds || 0) || 0,
@@ -5071,6 +5082,14 @@ const KEEPALIVE_KIND_META = {
   play: { label: '播放', desc: '拉取指定条目并播放一段时长' },
   checkin: { label: '签到', desc: '请求签到地址并校验关键字' },
 };
+// 执行方式：间隔与时钟是两个独立概念，旧规则只有「间隔 + 时段」一种，
+// 面板必须能区分「纯间隔」「每天定时」「间隔 + 时段」，否则「每 3 天」
+// 后面永远跟着一个毫无意义的时间输入框。
+const KEEPALIVE_MODE_META = {
+  interval: { label: '按间隔', desc: '每隔 N 天 M 小时执行一次，不看时钟' },
+  daily: { label: '每天定时', desc: '每天固定在某个时刻执行一次' },
+  window: { label: '间隔 + 时段', desc: '间隔到了之后，还要落在时段内才执行' },
+};
 const KEEPALIVE_STATUS_META = {
   ok: { label: '成功', cls: 'ok' },
   failed: { label: '失败', cls: 'failed' },
@@ -5137,6 +5156,11 @@ function normalizeKeepaliveKind(v) {
   return Object.prototype.hasOwnProperty.call(KEEPALIVE_KIND_META, v) ? v : 'login';
 }
 
+// 旧规则没有 mode 字段，它们的语义正是「间隔 + 时段」，不能默认成别的。
+function normalizeKeepaliveMode(v) {
+  return Object.prototype.hasOwnProperty.call(KEEPALIVE_MODE_META, v) ? v : 'window';
+}
+
 function newKeepaliveRuleId() {
   const used = new Set(editingKeepaliveRules.map(r => r.id));
   let i = 1;
@@ -5149,7 +5173,9 @@ function emptyKeepaliveRule() {
     id: newKeepaliveRuleId(),
     kind: 'login',
     enabled: true,
+    mode: 'interval',
     everyDays: 1,
+    everyHours: 0,
     at: '08:30',
     until: '',
     playSeconds: 120,
@@ -5210,10 +5236,30 @@ function keepaliveCell(n) {
   return `<span class="ka-state ${meta.cls}" title="${attr(tip)}">${parts.join(' · ')} · ${formatRelativeTime(latest.lastRunTs)} ${meta.label}</span>`;
 }
 
-// keepaliveWindowLabel renders the执行时段: a bare start time means "from then on",
-// and an end earlier than the start is a cross-midnight window.
+// keepaliveIntervalLabel renders the cadence alone: "every 2 days 6 hours",
+// "every 3 hours", "every day". The clock lives in keepaliveWindowLabel so the
+// two concepts never get glued into one unreadable cell again.
+function keepaliveIntervalLabel(rule) {
+  const mode = normalizeKeepaliveMode(rule.mode);
+  if (mode === 'daily') return '每天';
+  const days = Math.max(0, Number(rule.everyDays || 0));
+  const hours = Math.max(0, Number(rule.everyHours || 0));
+  if (!days && !hours) return '每天';
+  if (days === 1 && !hours) return '每天';
+  const parts = [];
+  if (days) parts.push(days + ' 天');
+  if (hours) parts.push(hours + ' 小时');
+  return '每 ' + parts.join(' ');
+}
+
+// keepaliveWindowLabel renders the执行时段 only where a window exists: a bare
+// start time means "from then on", and an end earlier than the start is a
+// cross-midnight window. Interval rules have no window at all.
 function keepaliveWindowLabel(rule) {
+  const mode = normalizeKeepaliveMode(rule.mode);
   const at = String(rule.at || '08:30');
+  if (mode === 'daily') return '每天 ' + at;
+  if (mode === 'interval') return '不限';
   const until = String(rule.until || '');
   if (!until) return at + ' 起';
   return at + '–' + until + (until <= at ? ' 跨夜' : '');
@@ -5257,20 +5303,37 @@ function keepaliveRuleRow(rule, idx) {
   const canRun = !!(editingNode && editingNode.name && rule.id);
   const hasParams = kind === 'play' || kind === 'checkin';
   const until = String(rule.until || '');
-  const everyTip = '执行间隔：每隔 N 天跑一次';
+  const mode = normalizeKeepaliveMode(rule.mode);
+  const modeMeta = KEEPALIVE_MODE_META[mode];
+  const modeOptions = Object.entries(KEEPALIVE_MODE_META).map(([value, meta]) => `<option value="${value}"${value === mode ? ' selected' : ''}>${meta.label}</option>`).join('');
+  const days = Math.max(0, Number(rule.everyDays || 0));
+  const hours = Math.max(0, Number(rule.everyHours || 0));
+  const everyTip = '间隔：每隔 N 天 M 小时执行一次；0 天 0 小时按每天处理';
   const atTip = '时段开始时间';
   const untilTip = '时段结束时间，留空表示从开始时间起一直有效';
+  const intervalFields = `<span class="ka-every-wrap" title="${everyTip}"><span class="ka-prefix">每</span>`
+    + `<input id="ka-every-${idx}" class="ka-every" type="number" min="0" max="365" value="${days}" onchange="updateKeepaliveRule(${idx},'everyDays',this.value)"/><span class="ka-suffix">天</span>`
+    + `<input id="ka-everyh-${idx}" class="ka-everyh" type="number" min="0" max="23" value="${hours}" onchange="updateKeepaliveRule(${idx},'everyHours',this.value)"/><span class="ka-suffix">小时</span></span>`;
+  let scheduleFields = '';
+  if (mode === 'daily') {
+    scheduleFields = `<span class="ka-window" title="${attr(modeMeta.desc)}"><span class="ka-prefix">每天</span>`
+      + `<input id="ka-at-${idx}" class="ka-at" type="time" value="${attr(rule.at || '08:30')}" title="每天的固定执行时刻" onchange="updateKeepaliveRule(${idx},'at',this.value)"/></span>`;
+  } else if (mode === 'interval') {
+    scheduleFields = intervalFields;
+  } else {
+    scheduleFields = intervalFields + `<span class="ka-window">`
+      + `<input id="ka-at-${idx}" class="ka-at" type="time" value="${attr(rule.at || '08:30')}" title="${atTip}" onchange="updateKeepaliveRule(${idx},'at',this.value)"/>`
+      + `<span class="ka-suffix">至</span>`
+      + `<input id="ka-until-${idx}" class="ka-until" type="time" value="${attr(until)}" title="${untilTip}" onchange="updateKeepaliveRule(${idx},'until',this.value)"/>`
+      + `</span>`
+      + (until ? '' : '<span class="ka-until-hint" title="留空表示从开始时间起一直有效">留空=全天</span>');
+  }
   return `<div class="ka-rule" data-idx="${idx}">
     <div class="ka-rule-line">
       <select id="ka-kind-${idx}" class="ka-kind" onchange="updateKeepaliveRule(${idx},'kind',this.value)" title="规则类型">${kindOptions}</select>
       <label class="ka-enable"><input id="ka-enable-${idx}" type="checkbox"${rule.enabled !== false ? ' checked' : ''} onchange="updateKeepaliveRule(${idx},'enabled',this.checked)"/>启用</label>
-      <span class="ka-every-wrap" title="${everyTip}"><span class="ka-prefix">每</span><input id="ka-every-${idx}" class="ka-every" type="number" min="1" max="365" value="${Number(rule.everyDays || 1)}" onchange="updateKeepaliveRule(${idx},'everyDays',this.value)"/><span class="ka-suffix">天</span></span>
-      <span class="ka-window">
-        <input id="ka-at-${idx}" class="ka-at" type="time" value="${attr(rule.at || '08:30')}" title="${atTip}" onchange="updateKeepaliveRule(${idx},'at',this.value)"/>
-        <span class="ka-suffix">至</span>
-        <input id="ka-until-${idx}" class="ka-until" type="time" value="${attr(until)}" title="${untilTip}" onchange="updateKeepaliveRule(${idx},'until',this.value)"/>
-      </span>
-      ${until ? '' : '<span class="ka-until-hint" title="留空表示从开始时间起一直有效">全天</span>'}
+      <select id="ka-mode-${idx}" class="ka-mode" onchange="updateKeepaliveRule(${idx},'mode',this.value)" title="${attr(modeMeta.desc)}">${modeOptions}</select>
+      ${scheduleFields}
       <div class="ka-actions">
         <button type="button" class="btn btn-sm"${canRun ? '' : ' disabled title="保存节点后即可执行"'} title="${canRun ? '忽略间隔与时段，立刻按这条规则跑一次' : '保存节点后即可执行'}" data-idx="${idx}" onclick="runKeepaliveRuleByIndex(this)">立即执行</button>
         <button type="button" class="btn btn-sm btn-danger" onclick="removeKeepaliveRule(${idx})">删除</button>
@@ -5306,7 +5369,11 @@ function syncKeepaliveRulesFromDom() {
     const enableEl = keepaliveRuleEl(idx, 'enable');
     if (enableEl) rule.enabled = !!enableEl.checked;
     const everyEl = keepaliveRuleEl(idx, 'every');
-    if (everyEl) rule.everyDays = Math.max(1, parseInt(everyEl.value || '1') || 1);
+    if (everyEl) rule.everyDays = Math.max(0, Math.min(365, parseInt(everyEl.value || '0') || 0));
+    const everyHEl = keepaliveRuleEl(idx, 'everyh');
+    if (everyHEl) rule.everyHours = Math.max(0, Math.min(23, parseInt(everyHEl.value || '0') || 0));
+    const modeEl = keepaliveRuleEl(idx, 'mode');
+    if (modeEl) rule.mode = normalizeKeepaliveMode(modeEl.value);
     const atEl = keepaliveRuleEl(idx, 'at');
     if (atEl) rule.at = atEl.value || rule.at;
     const untilEl = keepaliveRuleEl(idx, 'until');
@@ -5330,7 +5397,9 @@ function updateKeepaliveRule(idx, field, value) {
   if (!rule) return;
   if (field === 'kind') rule.kind = normalizeKeepaliveKind(value);
   else if (field === 'enabled') rule.enabled = !!value;
-  else if (field === 'everyDays') rule.everyDays = Math.max(1, parseInt(value || '1') || 1);
+  else if (field === 'mode') rule.mode = normalizeKeepaliveMode(value);
+  else if (field === 'everyDays') rule.everyDays = Math.max(0, Math.min(365, parseInt(value || '0') || 0));
+  else if (field === 'everyHours') rule.everyHours = Math.max(0, Math.min(23, parseInt(value || '0') || 0));
   else if (field === 'playSeconds') rule.playSeconds = Math.max(0, parseInt(value || '0') || 0);
   else rule[field] = value;
   renderKeepaliveRulesEditor();
@@ -5355,7 +5424,9 @@ function collectKeepaliveRules() {
     id: String(rule.id || ('r' + (idx + 1))),
     kind: normalizeKeepaliveKind(rule.kind),
     enabled: rule.enabled !== false,
-    everyDays: Math.max(1, parseInt(rule.everyDays || '1') || 1),
+    mode: normalizeKeepaliveMode(rule.mode),
+    everyDays: Math.max(0, Math.min(365, parseInt(rule.everyDays || '0') || 0)),
+    everyHours: Math.max(0, Math.min(23, parseInt(rule.everyHours || '0') || 0)),
     at: rule.at || '08:30',
     until: (rule.until || '').trim(),
     playSeconds: Math.max(0, parseInt(rule.playSeconds || '0') || 0),
@@ -5516,7 +5587,7 @@ function renderRulesPage() {
         <td class="mono">${esc(rule.id || '')}</td>
         <td>${KEEPALIVE_KIND_META[kind].label}</td>
         <td>${rule.enabled !== false ? '启用' : '<span class="badge dp-off">停用</span>'}</td>
-        <td class="cell-right">每 ${Number(rule.everyDays || 1)} 天</td>
+        <td class="cell-right">${esc(keepaliveIntervalLabel(rule))}</td>
         <td class="mono">${esc(keepaliveWindowLabel(rule))}</td>
         <td class="ka-param" title="${attr(keepaliveRuleSummary(rule))}">${esc(keepaliveRuleSummary(rule))}</td>
         <td>${keepaliveStateHtml(n.name, rule.id)}</td>
