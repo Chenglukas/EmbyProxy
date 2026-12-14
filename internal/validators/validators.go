@@ -341,6 +341,32 @@ func validateKeepaliveRules(value any) ([]storage.KeepaliveRule, string) {
 			Method:        strings.ToUpper(strings.TrimSpace(asString(raw["method"]))),
 			ExpectKeyword: truncate(strings.TrimSpace(asString(raw["expectKeyword"])), 128),
 		}
+		if rawVerify, ok := raw["verify"]; ok && rawVerify != nil {
+			verify := ToBool(rawVerify)
+			rule.Verify = &verify
+		}
+		body := asString(raw["body"])
+		if len(body) > 64*1024 {
+			return nil, fmt.Sprintf("第 %d 条保号规则的请求体过长（上限 64KB）", i+1)
+		}
+		rule.Body = body
+		switch strings.ToLower(strings.TrimSpace(asString(raw["bodyType"]))) {
+		case "", "auto":
+			rule.BodyType = "auto"
+		case "json", "application/json":
+			rule.BodyType = "json"
+		case "form", "form-urlencoded", "urlencoded", "application/x-www-form-urlencoded":
+			rule.BodyType = "form"
+		case "raw", "text":
+			rule.BodyType = "raw"
+		default:
+			return nil, fmt.Sprintf("第 %d 条保号规则的请求体类型只能是 auto / json / form / raw", i+1)
+		}
+		headers, ok := validateKeepaliveHeaders(asString(raw["headers"]))
+		if !ok {
+			return nil, fmt.Sprintf("第 %d 条保号规则的请求头格式不合法（每行 name: value）", i+1)
+		}
+		rule.Headers = headers
 		if rule.ID == "" || !regexp.MustCompile(`^[a-zA-Z0-9_-]{1,32}$`).MatchString(rule.ID) {
 			rule.ID = fmt.Sprintf("r%d", i+1)
 		}
@@ -411,8 +437,10 @@ func validateKeepaliveRules(value any) ([]storage.KeepaliveRule, string) {
 			if rule.Method == "" {
 				rule.Method = "GET"
 			}
-			if rule.Method != "GET" && rule.Method != "POST" && rule.Method != "PUT" && rule.Method != "HEAD" {
-				return nil, fmt.Sprintf("第 %d 条签到规则的请求方法只能是 GET / POST / PUT / HEAD", i+1)
+			switch rule.Method {
+			case "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD":
+			default:
+				return nil, fmt.Sprintf("第 %d 条签到规则的请求方法只能是 GET / POST / PUT / PATCH / DELETE / HEAD", i+1)
 			}
 		default:
 			return nil, fmt.Sprintf("第 %d 条保号规则的类型只能是 login / play / checkin", i+1)
@@ -420,4 +448,63 @@ func validateKeepaliveRules(value any) ([]storage.KeepaliveRule, string) {
 		out = append(out, rule)
 	}
 	return out, ""
+}
+
+// validateKeepaliveHeaders checks the "Name: value" header block of a keepalive
+// rule and normalizes it to one canonical line per header. Text that the sender
+// would silently skip is reported back instead of being stored and then ignored.
+func validateKeepaliveHeaders(input string) (string, bool) {
+	if strings.TrimSpace(input) == "" {
+		return "", true
+	}
+	lines := strings.Split(strings.ReplaceAll(input, "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		line = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(line), "\\"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		sep := strings.IndexAny(line, ":=")
+		if sep <= 0 {
+			return "", false
+		}
+		name := strings.TrimSpace(line[:sep])
+		if !isHeaderToken(name) {
+			return "", false
+		}
+		value := strings.TrimSpace(line[sep+1:])
+		if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
+			value = value[1 : len(value)-1]
+		}
+		for _, r := range value {
+			if (r < 0x20 && r != '\t') || r == 0x7f {
+				return "", false
+			}
+		}
+		out = append(out, name+": "+value)
+		if len(out) > 50 {
+			return "", false
+		}
+	}
+	joined := strings.Join(out, "\n")
+	if len(joined) > 8*1024 {
+		return "", false
+	}
+	return joined, true
+}
+
+// isHeaderToken reports whether name is an RFC 7230 token.
+func isHeaderToken(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case strings.ContainsRune("!#$%&'*+-.^_`|~", r):
+		default:
+			return false
+		}
+	}
+	return true
 }

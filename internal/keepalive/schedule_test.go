@@ -185,7 +185,7 @@ func TestShouldRunIntervalDaysPlusHours(t *testing.T) {
 	ran := at(2026, 3, 10, 0, 0)
 	st := storage.KeepaliveRuleState{LastRunTS: ran.UnixMilli(), LastStatus: StatusOK}
 
-	if ShouldRun(ran.Add(48 * time.Hour), rule, st) {
+	if ShouldRun(ran.Add(48*time.Hour), rule, st) {
 		t.Fatal("48h is short of a 2d12h interval")
 	}
 	if !ShouldRun(ran.Add(60*time.Hour+time.Minute), rule, st) {

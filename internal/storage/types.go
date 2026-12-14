@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"hash/fnv"
 	"net/url"
 	"regexp"
@@ -73,10 +75,31 @@ type KeepaliveRule struct {
 	// play
 	PlaySeconds int    `json:"playSeconds,omitempty"`
 	ItemID      string `json:"itemId,omitempty"`
+	// Verify asks the upstream, after the play session, whether the account's
+	// UserData actually recorded it (PlayCount / LastPlayedDate changed). nil
+	// means "yes" — a play-time based keepalive whose playback was not recorded
+	// did not keep anything alive, and the panel should say so.
+	Verify *bool `json:"verify,omitempty"`
 	// checkin
 	URL           string `json:"url,omitempty"`
 	Method        string `json:"method,omitempty"` // GET | POST
 	ExpectKeyword string `json:"expectKeyword,omitempty"`
+	// Body is the check-in request body. {{unix}} {{ms}} {{date}} {{datetime}}
+	// {{iso}} {{yyyymmdd}} and {{uuid}} are expanded at send time, so a signed
+	// check-in keeps working without editing the rule every day.
+	Body string `json:"body,omitempty"`
+	// BodyType is auto (default) | json | form | raw. auto sniffs the body and
+	// converts between JSON and form encoding in either direction.
+	BodyType string `json:"bodyType,omitempty"`
+	// Headers adds request headers, one "Name: value" per line. Login, check-in
+	// and play all send them, because some sites only accept a request that
+	// carries their own Referer / X-Requested-With / cookie.
+	Headers string `json:"headers,omitempty"`
+}
+
+// VerifyPlayback reports whether a play rule should confirm upstream accounting.
+func (r KeepaliveRule) VerifyPlayback() bool {
+	return r.Verify == nil || *r.Verify
 }
 
 // Keepalive rule kinds.
@@ -118,6 +141,95 @@ type TGConfig struct {
 	ServerRemark  string `json:"serverRemark"`
 	ReportEnabled bool   `json:"reportEnabled"`
 	ReportTime    string `json:"reportTime"`
+	// ReportDays is the report window in days: 1 = 日报, 7 = 周报, 30 = 月报,
+	// anything else = a custom window. 0 means "not set" and reads as 1.
+	ReportDays int `json:"reportDays,omitempty"`
+	// ReportAccounts adds the upstream media summary (what each keepalive account
+	// actually played) to the report. Unset means enabled; the field stays
+	// comparable (no pointer) so two configs can be compared with ==, which the
+	// instance sync relies on.
+	ReportAccounts TriStateBool `json:"reportAccounts"`
+}
+
+// TriStateBool is a comparable bool that can also be "not configured yet". It
+// marshals as a plain boolean (or null when unset) because the panel and the
+// stored JSON expect one, and it un-marshals null/missing as unset.
+type TriStateBool int
+
+const (
+	// TriUnset means the option was never written; callers pick the default.
+	TriUnset TriStateBool = iota
+	TriTrue
+	TriFalse
+)
+
+// MarshalJSON writes true/false, or null when unset.
+func (t TriStateBool) MarshalJSON() ([]byte, error) {
+	switch t {
+	case TriTrue:
+		return []byte("true"), nil
+	case TriFalse:
+		return []byte("false"), nil
+	default:
+		return []byte("null"), nil
+	}
+}
+
+// UnmarshalJSON accepts true/false/null (and a missing key, which never reaches
+// this method).
+func (t *TriStateBool) UnmarshalJSON(data []byte) error {
+	switch string(bytes.TrimSpace(data)) {
+	case "true":
+		*t = TriTrue
+	case "false":
+		*t = TriFalse
+	case "null", "", `""`:
+		*t = TriUnset
+	default:
+		return fmt.Errorf("reportAccounts: 期望 true/false/null，得到 %s", strings.TrimSpace(string(data)))
+	}
+	return nil
+}
+
+// Or resolves the unset state to the caller's default.
+func (t TriStateBool) Or(def bool) bool {
+	switch t {
+	case TriTrue:
+		return true
+	case TriFalse:
+		return false
+	default:
+		return def
+	}
+}
+
+// String renders the state for logs.
+func (t TriStateBool) String() string {
+	switch t {
+	case TriTrue:
+		return "true"
+	case TriFalse:
+		return "false"
+	default:
+		return "unset"
+	}
+}
+
+// ReportDaysOrDefault clamps the report window to 1..3650, defaulting to 1.
+func (c TGConfig) ReportDaysOrDefault() int {
+	days := c.ReportDays
+	if days <= 0 {
+		return 1
+	}
+	if days > 3650 {
+		return 3650
+	}
+	return days
+}
+
+// IncludeAccounts reports whether the upstream media summary belongs in a report.
+func (c TGConfig) IncludeAccounts() bool {
+	return c.ReportAccounts.Or(true)
 }
 
 type SystemConfig struct {

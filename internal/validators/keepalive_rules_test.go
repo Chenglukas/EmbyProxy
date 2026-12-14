@@ -83,7 +83,7 @@ func TestValidateKeepaliveRulesWindow(t *testing.T) {
 // A checkin rule may use any method the panel offers; anything else must be
 // refused instead of being sent as a body-less GET.
 func TestValidateKeepaliveRulesCheckinMethod(t *testing.T) {
-	for _, method := range []string{"GET", "POST", "PUT", "HEAD"} {
+	for _, method := range []string{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"} {
 		want := map[string]any{"kind": "checkin", "url": "https://e.example.com/checkin", "method": method}
 		rules, errText := validateKeepaliveRules([]any{want})
 		if errText != "" {
@@ -93,8 +93,8 @@ func TestValidateKeepaliveRulesCheckinMethod(t *testing.T) {
 			t.Fatalf("Method = %q, want %q", rules[0].Method, method)
 		}
 	}
-	if _, errText := validateKeepaliveRules([]any{map[string]any{"kind": "checkin", "url": "https://e.example.com/checkin", "method": "DELETE"}}); errText == "" {
-		t.Fatal("DELETE should be refused")
+	if _, errText := validateKeepaliveRules([]any{map[string]any{"kind": "checkin", "url": "https://e.example.com/checkin", "method": "TRACE"}}); errText == "" {
+		t.Fatal("TRACE should be refused")
 	}
 }
 
@@ -119,13 +119,13 @@ func TestValidateKeepaliveRulesAssignsIDs(t *testing.T) {
 // keep a stale window that would make the scheduler skip it.
 func TestValidateKeepaliveRulesMode(t *testing.T) {
 	cases := []struct {
-		name        string
-		rule        map[string]any
-		wantMode    string
-		wantDays    int
-		wantHours   int
-		wantUntil   string
-		wantErr     bool
+		name      string
+		rule      map[string]any
+		wantMode  string
+		wantDays  int
+		wantHours int
+		wantUntil string
+		wantErr   bool
 	}{
 		{
 			name:      "omitted mode stays window for legacy rules",
@@ -199,5 +199,50 @@ func TestValidateKeepaliveRulesMode(t *testing.T) {
 				t.Fatalf("Until = %q, want %q", got.Until, tc.wantUntil)
 			}
 		})
+	}
+}
+
+// The check-in payload is what the sites that only "keep alive" through a POST
+// actually grade, so the editor round-trip has to preserve body, encoding and
+// headers verbatim and reject an encoding it cannot send.
+func TestValidateKeepaliveRuleBody(t *testing.T) {
+	rules, errText := validateKeepaliveRules([]any{map[string]any{
+		"kind":     "checkin",
+		"url":      "https://site.example/checkin",
+		"method":   "post",
+		"body":     `{"sign":"{{ms}}","uid":7}`,
+		"bodyType": "application/json",
+		"headers":  "X-Token: abc\nReferer: https://site.example/",
+	}})
+	if errText != "" {
+		t.Fatalf("unexpected error: %s", errText)
+	}
+	got := rules[0]
+	if got.Method != "POST" {
+		t.Fatalf("Method = %q, want POST", got.Method)
+	}
+	if got.Body != `{"sign":"{{ms}}","uid":7}` {
+		t.Fatalf("Body = %q", got.Body)
+	}
+	if got.BodyType != "json" {
+		t.Fatalf("BodyType = %q, want json", got.BodyType)
+	}
+	if got.Headers != "X-Token: abc\nReferer: https://site.example/" {
+		t.Fatalf("Headers = %q", got.Headers)
+	}
+	if !got.VerifyPlayback() {
+		t.Fatal("verify must default to on when the rule does not set it")
+	}
+	if _, errText := validateKeepaliveRules([]any{map[string]any{
+		"kind": "checkin", "url": "https://site.example/checkin", "method": "POST",
+		"body": "a=1", "bodyType": "xml",
+	}}); errText == "" {
+		t.Fatal("an unknown body type must be rejected")
+	}
+	if _, errText := validateKeepaliveRules([]any{map[string]any{
+		"kind": "checkin", "url": "https://site.example/checkin", "method": "POST",
+		"headers": "no colon here",
+	}}); errText == "" {
+		t.Fatal("a malformed header line must be rejected")
 	}
 }

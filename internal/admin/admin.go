@@ -661,6 +661,8 @@ func (h *Handler) dispatch(ctx context.Context, uid, action string, body map[str
 		return h.tgSet(ctx, body), http.StatusOK
 	case "tg.test":
 		return h.tgTest(ctx, body)
+	case "tg.report":
+		return h.tgReport(ctx, body)
 	case "tg.getMe":
 		return h.tgGetMe(ctx, body), http.StatusOK
 	case "tg.chats":
@@ -677,6 +679,8 @@ func (h *Handler) dispatch(ctx context.Context, uid, action string, body map[str
 		return h.keepaliveTest(ctx, body)
 	case "keepalive.check":
 		return h.keepaliveCheck(ctx, uid, body), http.StatusOK
+	case "keepalive.summary":
+		return h.keepaliveSummary(ctx, uid, body), http.StatusOK
 	case "stats.get":
 		days := clamp(intValue(body["days"], 7), 1, 30)
 		stats, err := h.store.GetPlayStats(ctx, days)
@@ -1348,7 +1352,7 @@ func (h *Handler) tgTest(ctx context.Context, body map[string]any) (map[string]a
 	if cfg.Token == "" || cfg.Chat == "" {
 		return fail("请先填写 Bot Token 和 Chat ID"), http.StatusOK
 	}
-	text, err := h.telegram.BuildReport(ctx, cfg.ReportTime, time.Now().UnixMilli())
+	text, err := h.telegram.BuildRangeReportWithAccounts(ctx, cfg.ReportTime, cfg.ReportDaysOrDefault(), time.Now().UnixMilli(), cfg.IncludeAccounts())
 	if err != nil {
 		return fail(err.Error()), http.StatusInternalServerError
 	}
@@ -1356,6 +1360,31 @@ func (h *Handler) tgTest(ctx context.Context, body map[string]any) (map[string]a
 		return fail(err.Error()), http.StatusOK
 	}
 	return ok(), http.StatusOK
+}
+
+// tgReport renders (and optionally sends) the report for an explicit window, so
+// the operator can say "近 7 天" / "近 30 天" / any custom day count instead of
+// being locked to one daily digest. {"days":7,"preview":true} only renders.
+func (h *Handler) tgReport(ctx context.Context, body map[string]any) (map[string]any, int) {
+	cfg, errMsg := h.tgConfigFromBody(ctx, body)
+	if errMsg != "" {
+		return fail(errMsg), http.StatusOK
+	}
+	days := clamp(intValue(body["days"], cfg.ReportDaysOrDefault()), 1, 3650)
+	text, err := h.telegram.BuildRangeReportWithAccounts(ctx, cfg.ReportTime, days, time.Now().UnixMilli(), cfg.IncludeAccounts())
+	if err != nil {
+		return fail(err.Error()), http.StatusInternalServerError
+	}
+	if boolValue(body, "preview", false) {
+		return map[string]any{"ok": true, "days": days, "text": text, "preview": true}, http.StatusOK
+	}
+	if cfg.Token == "" || cfg.Chat == "" {
+		return fail("请先填写 Bot Token 和 Chat ID"), http.StatusOK
+	}
+	if err := h.telegram.Send(ctx, cfg, text); err != nil {
+		return fail(err.Error()), http.StatusOK
+	}
+	return map[string]any{"ok": true, "days": days, "text": text}, http.StatusOK
 }
 
 // parseTGConfig validates Telegram settings from the admin form and returns a user-facing error message.
@@ -1388,14 +1417,27 @@ func parseTGConfig(cfgMap map[string]any) (storage.TGConfig, string) {
 			return storage.TGConfig{}, "Telegram API 域名不合法（需以 http:// 或 https:// 开头）"
 		}
 	}
+	reportDays := clamp(intValue(cfgMap["reportDays"], 1), 1, 3650)
+	// Only an explicit checkbox decides this; a body without the key keeps the
+	// field unset so a config round-trip stays comparable (instance sync uses ==).
+	reportAccounts := storage.TriUnset
+	if _, ok := cfgMap["reportAccounts"]; ok {
+		if boolValue(cfgMap, "reportAccounts", true) {
+			reportAccounts = storage.TriTrue
+		} else {
+			reportAccounts = storage.TriFalse
+		}
+	}
 	return storage.TGConfig{
-		Enabled:       validators.ToBool(cfgMap["enabled"]),
-		Token:         strings.TrimSpace(asString(cfgMap["token"])),
-		Chat:          strings.TrimSpace(asString(cfgMap["chat"])),
-		APIBase:       apiBase,
-		ServerRemark:  serverRemark,
-		ReportEnabled: boolValue(cfgMap, "reportEnabled", validators.ToBool(cfgMap["enabled"])),
-		ReportTime:    reportTime,
+		Enabled:        validators.ToBool(cfgMap["enabled"]),
+		Token:          strings.TrimSpace(asString(cfgMap["token"])),
+		Chat:           strings.TrimSpace(asString(cfgMap["chat"])),
+		APIBase:        apiBase,
+		ServerRemark:   serverRemark,
+		ReportEnabled:  boolValue(cfgMap, "reportEnabled", validators.ToBool(cfgMap["enabled"])),
+		ReportTime:     reportTime,
+		ReportDays:     reportDays,
+		ReportAccounts: reportAccounts,
 	}, ""
 }
 
@@ -2037,12 +2079,39 @@ func (h *Handler) keepaliveCheck(ctx context.Context, uid string, body map[strin
 	if errMsg != "" {
 		return fail(errMsg)
 	}
-	report := h.keeper.CheckAccount(ctx, node)
+	report := h.keeper.CheckAccountWithHeaders(ctx, node, asString(body["headers"]))
 	out := map[string]any{"ok": report.OK, "report": report}
 	if !report.OK {
 		out["error"] = report.Error
 	}
 	return out
+}
+
+// keepaliveSummary reads what an account actually played upstream inside the
+// requested window — the only trustworthy answer to "did the play-rule keepalive
+// really work?" A node name selects one node; an empty name summarises every
+// node that has keepalive credentials.
+//
+// POST /admin/api/keepalive/summary {"node":"...","days":30}
+func (h *Handler) keepaliveSummary(ctx context.Context, uid string, body map[string]any) map[string]any {
+	if h.keeper == nil {
+		return fail("保号引擎未初始化")
+	}
+	days := h.keeper.SummaryDays(intValue(body["days"], 7))
+	name := validators.NormalizeName(asString(body["node"]))
+	if name == "" {
+		nodes, err := h.store.ListNodes(ctx, uid)
+		if err != nil {
+			return fail(err.Error())
+		}
+		sums := h.keeper.AllNodeSummaries(ctx, nodes, days)
+		return map[string]any{"ok": true, "days": days, "summaries": sums, "count": len(sums)}
+	}
+	sum, err := h.keeper.NodeSummary(ctx, name, days)
+	if err != nil {
+		return fail(err.Error())
+	}
+	return map[string]any{"ok": true, "days": days, "summary": sum}
 }
 
 // keepaliveTargetNode prefers the unsaved editor values and backfills whatever
@@ -2054,6 +2123,21 @@ func (h *Handler) keepaliveTargetNode(ctx context.Context, uid string, body map[
 		Target:        strings.TrimSpace(asString(body["target"])),
 		KeepaliveUser: strings.TrimSpace(asString(body["user"])),
 		KeepalivePass: asString(body["pass"]),
+	}
+	// Identity settings decide the DeviceId / client shape the check presents:
+	// the editor's unsaved values win, otherwise the stored node's settings are
+	// used, so the diagnosis tests the same impersonated account the run uses.
+	_, hasImpersonate := body["impersonate"]
+	_, hasProfile := body["impersonateProfile"]
+	_, hasShared := body["sharedDeviceIdentity"]
+	if hasImpersonate {
+		node.Impersonate = validators.ToBool(body["impersonate"])
+	}
+	if hasProfile {
+		node.ImpersonateProfile = asString(body["impersonateProfile"])
+	}
+	if hasShared {
+		node.SharedDeviceIdentity = boolValue(body, "sharedDeviceIdentity", false)
 	}
 	var stored *storage.Node
 	if node.Name != "" {
@@ -2070,6 +2154,15 @@ func (h *Handler) keepaliveTargetNode(ctx context.Context, uid string, body map[
 		}
 		if node.KeepalivePass == "" {
 			node.KeepalivePass = stored.KeepalivePass
+		}
+		if !hasImpersonate {
+			node.Impersonate = stored.Impersonate
+		}
+		if !hasProfile {
+			node.ImpersonateProfile = stored.ImpersonateProfile
+		}
+		if !hasShared {
+			node.SharedDeviceIdentity = stored.SharedDeviceIdentity
 		}
 	}
 	if node.Target == "" {

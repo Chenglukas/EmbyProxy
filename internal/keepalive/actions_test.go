@@ -169,6 +169,9 @@ func newRunner(t *testing.T) (*Runner, *storage.Store) {
 	// One "second" of playback per 5ms keeps play tests instant while the code
 	// path (10 progress seconds per report) stays identical to production.
 	r.unit = 5 * time.Millisecond
+	// No async-UserData grace period in tests: the fake either records the play
+	// or it does not, and waiting 1.5s per test buys nothing.
+	r.verifyDelay = 0
 	return r, store
 }
 

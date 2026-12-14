@@ -139,15 +139,15 @@ func TestSameSiteHost(t *testing.T) {
 
 func TestRegistrableDomain(t *testing.T) {
 	tests := map[string]string{
-		"v1-vod1.uhdnow.com":     "uhdnow.com",
-		"v1.uhdnow.com:443":      "uhdnow.com",
-		"cdn.example.co.uk":      "example.co.uk",
-		"a.b.c.example.com":      "example.com",
-		"example.com":            "example.com",
-		"com":                    "",
-		"192.168.1.1":            "",
-		"[::1]:8080":             "",
-		"":                       "",
+		"v1-vod1.uhdnow.com": "uhdnow.com",
+		"v1.uhdnow.com:443":  "uhdnow.com",
+		"cdn.example.co.uk":  "example.co.uk",
+		"a.b.c.example.com":  "example.com",
+		"example.com":        "example.com",
+		"com":                "",
+		"192.168.1.1":        "",
+		"[::1]:8080":         "",
+		"":                   "",
 	}
 	for host, want := range tests {
 		if got := registrableDomain(host); got != want {

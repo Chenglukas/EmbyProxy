@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"embyproxy/internal/identity"
 	"embyproxy/internal/logging"
 	"embyproxy/internal/storage"
 )
@@ -76,10 +77,17 @@ type Runner struct {
 	store  *storage.Store
 	log    *logging.Logger
 	client *http.Client
-	now    func() time.Time
+	// ids resolves the impersonated identity (shared device ID) so keepalive
+	// traffic looks like the same client as everything else proxied to the node.
+	ids *identity.Manager
+	now func() time.Time
 	// unit is the wall-clock length of one "second" of playback. Production
 	// keeps 1s; tests shrink it so a play rule finishes instantly.
 	unit time.Duration
+	// verifyDelay is how long to wait before re-reading UserData after a play.
+	// Emby writes UserData asynchronously on some servers, so one short retry
+	// avoids reporting a false negative.
+	verifyDelay time.Duration
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
@@ -87,13 +95,21 @@ type Runner struct {
 
 // New builds a runner bound to store. log may be nil.
 func New(store *storage.Store, log *logging.Logger) *Runner {
+	return NewWithIdentity(store, log, nil)
+}
+
+// NewWithIdentity builds a runner that also honours each node's impersonation
+// settings (client label plus shared device ID).
+func NewWithIdentity(store *storage.Store, log *logging.Logger, ids *identity.Manager) *Runner {
 	return &Runner{
-		store:  store,
-		log:    log,
-		client: &http.Client{Timeout: requestTimeout},
-		now:    time.Now,
-		unit:   time.Second,
-		locks:  map[string]*sync.Mutex{},
+		store:       store,
+		log:         log,
+		client:      &http.Client{Timeout: requestTimeout},
+		ids:         ids,
+		now:         time.Now,
+		unit:        time.Second,
+		verifyDelay: 1500 * time.Millisecond,
+		locks:       map[string]*sync.Mutex{},
 	}
 }
 

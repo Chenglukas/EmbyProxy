@@ -97,9 +97,12 @@ func main() {
 	proxyHandler := proxy.New(cfg, store, ids, log)
 	adminHandler := admin.New(cfg, store, checker, tg, log, proxyHandler.ResetNodeRoutingState, proxyHandler)
 
-	keepaliveRunner := keepalive.New(store, log)
+	keepaliveRunner := keepalive.NewWithIdentity(store, log, ids)
 	keepaliveRunner.Start(ctx)
 	adminHandler.SetKeepaliveRunner(keepaliveRunner)
+	// The report's account half is read from the upstreams themselves, so the
+	// daily/weekly/monthly digest can say what was actually played.
+	tg.SetSummaryProvider(keepaliveRunner)
 
 	scheduler.New(log, tg, proxyHandler.CleanupTTLMaps).Start(ctx)
 

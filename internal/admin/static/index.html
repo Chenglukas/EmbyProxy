@@ -1232,8 +1232,27 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
 #keepaliveRules .ka-rule-line .ka-enable { padding-right: 2px; }
 #keepaliveRules .ka-rule-line .ka-actions { gap: 6px; }
 
-/* final column balance: give the strategy chips room, trim the address column */
-.node-table th:nth-child(1), .node-table td:nth-child(1) { width: 76px; }
+/* keepalive payload editor: body + headers, the two fields a 签到 API needs */
+.ka-payload { flex: 1 1 100%; display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+.ka-payload-head { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--ink-3); }
+.ka-payload-hint { font-size: 11px; color: var(--ink-4, var(--ink-3)); opacity: .85; }
+.ka-textarea { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--surface-2, #fff); color: var(--ink-1); font-family: var(--mono, ui-monospace, monospace); font-size: 12px; line-height: 1.5; resize: vertical; }
+.ka-textarea:focus { outline: none; border-color: var(--accent); }
+.ka-verify-wrap { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--ink-2); white-space: nowrap; }
+.ka-summary-days { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--ink-3); }
+.ka-summary-days input { width: 62px; }
+.ka-sum-stats { font-size: 12px; color: var(--ink-2); padding: 2px 0 6px; }
+.ka-sum-item { display: flex; flex-direction: column; gap: 1px; padding: 6px 10px; border-left: 2px solid var(--accent); margin: 0 0 6px; }
+.ka-sum-item b { font-size: 13px; font-weight: 600; color: var(--ink-1); }
+.ka-sum-item small { font-size: 11px; color: var(--ink-3); }
+.ka-sum-error { font-size: 12px; color: var(--warn, #b45309); padding: 6px 0; }
+.ka-sum-more { font-size: 11px; color: var(--ink-3); }
+.report-preview { max-height: 320px; overflow: auto; margin: 8px 0 0; padding: 10px 12px; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--surface-2, #fafafa); color: var(--ink-1); font-family: var(--mono, ui-monospace, monospace);
+  font-size: 12px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
+
+/* final column balance: give the strategy chips room, trim the address column */.node-table th:nth-child(1), .node-table td:nth-child(1) { width: 76px; }
 .node-table th:nth-child(2), .node-table td:nth-child(2) { width: 164px; }
 .node-table th:nth-child(4), .node-table td:nth-child(4) { width: 168px; }
 .node-table th:nth-child(5), .node-table td:nth-child(5) { width: 86px; }
@@ -1584,9 +1603,12 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
           <div class="ka-toolbar">
             <button type="button" class="btn btn-sm" onclick="addKeepaliveRule()">添加规则</button>
             <button type="button" class="btn btn-sm" id="kaCheckBtn" onclick="checkKeepaliveAccount()">测试账号连通</button>
+            <span class="ka-summary-days"><input type="number" id="kaSummaryDays" min="1" max="3650" value="30" title="播放总结的天数窗口"/>天</span>
+            <button type="button" class="btn btn-sm" id="kaSummaryBtn" onclick="summarizeAccountPlayback()">播放总结</button>
             <span class="ka-check-status" id="kaCheckStatus"></span>
           </div>
           <div class="ka-check" id="kaCheckResult" style="display:none"></div>
+          <div class="ka-check" id="kaSummaryResult" style="display:none"></div>
         </div>
       </div>
     </div>
@@ -2104,6 +2126,31 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
       <div class="form-group tg-report-setting">
         <label for="tg-reportTime">日报推送时间 <span class="form-hint">北京时间</span></label>
         <input type="time" id="tg-reportTime" value="08:00"/>
+      </div>
+
+      <div class="form-group tg-report-setting">
+        <label for="tg-reportDays">总结周期 <span class="form-hint">天。1=日报，7=周报，30=月报，可填任意天数</span></label>
+        <div class="input-with-action">
+          <input type="number" id="tg-reportDays" min="1" max="3650" value="1" onchange="syncReportDaysHint()"/>
+          <button type="button" class="btn btn-sm" onclick="setReportDays(7)">7 天</button>
+          <button type="button" class="btn btn-sm" onclick="setReportDays(30)">30 天</button>
+        </div>
+        <span class="form-hint" id="tg-reportDaysHint">日报</span>
+      </div>
+
+      <div class="toggle-row form-full tg-report-setting">
+        <input type="checkbox" id="tg-reportAccounts" onchange="syncTgReportControls()"/>
+        <label for="tg-reportAccounts">报告里附上账号播放总结 <span class="form-hint">直接读上游：谁真播了什么、播了几次</span></label>
+      </div>
+
+      <div class="form-group form-full tg-report-setting">
+        <label>报告预览 <span class="form-hint">按当前表单里的设置渲染，不会发送</span></label>
+        <div class="input-with-action">
+          <input type="number" id="tg-previewDays" min="1" max="3650" value="1"/>
+          <button type="button" class="btn btn-sm" onclick="previewTgReport(false)">预览</button>
+          <button type="button" class="btn btn-sm" onclick="previewTgReport(true)">按此周期现在推送</button>
+        </div>
+        <pre class="report-preview" id="tgReportPreview" style="display:none"></pre>
       </div>
 
     </div>
@@ -2989,6 +3036,10 @@ function fillNodeForm(n) {
     url: r.url || '',
     method: (r.method || 'GET').toUpperCase(),
     expectKeyword: r.expectKeyword || '',
+    body: r.body || '',
+    bodyType: r.bodyType || 'auto',
+    headers: r.headers || '',
+    verify: r.verify !== false,
   }));
   renderKeepaliveRulesEditor();
 }
@@ -4025,8 +4076,46 @@ async function openTgModal() {
   document.getElementById('tg-serverRemark').value = c.serverRemark || '';
   document.getElementById('tg-reportEnabled').checked = c.reportEnabled === true;
   document.getElementById('tg-reportTime').value = c.reportTime || '08:00';
+  document.getElementById('tg-reportDays').value = String(c.reportDays || 1);
+  document.getElementById('tg-previewDays').value = String(c.reportDays || 1);
+  // Absent means "on": older configs never had this switch.
+  document.getElementById('tg-reportAccounts').checked = c.reportAccounts !== false;
+  const previewEl = document.getElementById('tgReportPreview');
+  if (previewEl) { previewEl.style.display = 'none'; previewEl.textContent = ''; }
+  syncReportDaysHint();
   syncTgNotificationControls();
   showModal('tgModal');
+}
+
+function setReportDays(days) {
+  document.getElementById('tg-reportDays').value = String(days);
+  document.getElementById('tg-previewDays').value = String(days);
+  syncReportDaysHint();
+}
+
+function syncReportDaysHint() {
+  const el = document.getElementById('tg-reportDays');
+  const hint = document.getElementById('tg-reportDaysHint');
+  if (!el || !hint) return;
+  const days = Math.max(1, parseInt(el.value || '1') || 1);
+  if (days === 1) hint.textContent = '每日推送日报';
+  else if (days === 7) hint.textContent = '每周推送周报（近 7 天）';
+  else if (days === 30) hint.textContent = '每月推送月报（近 30 天）';
+  else hint.textContent = '每 ' + days + ' 天推送一次（近 ' + days + ' 天）';
+}
+
+// previewTgReport renders the report for an explicit window from the unsaved
+// form values; with send=true it goes out immediately.
+async function previewTgReport(send) {
+  const days = Math.max(1, parseInt(document.getElementById('tg-previewDays').value || '1') || 1);
+  const box = document.getElementById('tgReportPreview');
+  const r = await api('tg.report', { config: readTgForm(), days: days, preview: !send });
+  if (r._stale) return;
+  if (box && typeof r.text === 'string' && r.text) {
+    box.style.display = '';
+    box.textContent = r.text;
+  }
+  toast(r.ok ? (send ? '已推送近 ' + days + ' 天总结' : '预览已生成') : '失败: ' + (r.error || '未知错误'), r.ok ? 'ok' : 'err');
 }
 
 function closeTgModal() { hideModal('tgModal'); }
@@ -4040,8 +4129,9 @@ function syncTgReportControls() {
   document.querySelectorAll('.tg-report-setting').forEach(el => {
     el.hidden = !reportEnabled;
   });
-  ['tg-reportTime'].forEach(id => {
-    document.getElementById(id).disabled = !reportEnabled;
+  ['tg-reportTime', 'tg-reportDays', 'tg-reportAccounts', 'tg-previewDays'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = !reportEnabled;
   });
 }
 
@@ -4054,6 +4144,8 @@ function readTgForm() {
     serverRemark: document.getElementById('tg-serverRemark').value.trim(),
     reportEnabled: document.getElementById('tg-reportEnabled').checked,
     reportTime: document.getElementById('tg-reportTime').value,
+    reportDays: Math.max(1, parseInt(document.getElementById('tg-reportDays').value || '1') || 1),
+    reportAccounts: document.getElementById('tg-reportAccounts').checked,
   };
 }
 
@@ -5183,6 +5275,11 @@ function emptyKeepaliveRule() {
     url: '',
     method: 'GET',
     expectKeyword: '',
+    // 请求体 / 请求头 / 播放核验：签到墙和「必须带 UA·Referer」的站点靠这三项才登得进去。
+    body: '',
+    bodyType: 'auto',
+    headers: '',
+    verify: true,
   };
 }
 
@@ -5274,7 +5371,9 @@ function keepaliveRuleSummary(rule) {
   if (kind === 'checkin') {
     const method = (rule.method || 'GET').toUpperCase();
     const url = rule.url || '（未填写地址）';
-    return method + ' ' + url + (rule.expectKeyword ? ' · 含 ' + rule.expectKeyword : '');
+    const bodyNote = (rule.body || '').trim() ? ' · 带体' : '';
+    const headerNote = (rule.headers || '').trim() ? ' · 带头' : '';
+    return method + ' ' + url + bodyNote + headerNote + (rule.expectKeyword ? ' · 含 ' + rule.expectKeyword : '');
   }
   return '账号密码登录';
 }
@@ -5291,12 +5390,28 @@ function keepaliveRuleRow(rule, idx) {
   let extra = '';
   if (kind === 'play') {
     extra = `<input id="ka-sec-${idx}" class="ka-sec" type="number" min="0" max="86400" value="${Number(rule.playSeconds || 0)}" title="每次播放时长（秒）" onchange="updateKeepaliveRule(${idx},'playSeconds',this.value)"/><span class="ka-suffix">秒</span>`
-      + `<input id="ka-item-${idx}" class="ka-item" type="text" value="${attr(rule.itemId || '')}" placeholder="ItemId（留空用随机条目）" onchange="updateKeepaliveRule(${idx},'itemId',this.value)"/>`;
+      + `<input id="ka-item-${idx}" class="ka-item" type="text" value="${attr(rule.itemId || '')}" placeholder="ItemId（留空用随机条目）" onchange="updateKeepaliveRule(${idx},'itemId',this.value)"/>`
+      + `<label class="ka-verify-wrap" title="播放后回读上游 UserData：只有服务器真的记了这次播放才算保号成功"><input id="ka-verify-${idx}" type="checkbox"${rule.verify !== false ? ' checked' : ''} onchange="updateKeepaliveRule(${idx},'verify',this.checked)"/>核验上游记账</label>`;
   } else if (kind === 'checkin') {
-    const methods = ['GET', 'POST', 'PUT', 'HEAD'].map(m => `<option value="${m}"${m === (rule.method || 'GET') ? ' selected' : ''}>${m}</option>`).join('');
-    extra = `<select id="ka-method-${idx}" class="ka-method" onchange="updateKeepaliveRule(${idx},'method',this.value)">${methods}</select>`
-      + `<input id="ka-url-${idx}" class="ka-url" type="text" value="${attr(rule.url || '')}" placeholder="签到地址 https://…" onchange="updateKeepaliveRule(${idx},'url',this.value)"/>`
-      + `<input id="ka-keyword-${idx}" class="ka-keyword" type="text" value="${attr(rule.expectKeyword || '')}" placeholder="期望关键字（可空）" onchange="updateKeepaliveRule(${idx},'expectKeyword',this.value)"/>`;
+    const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'].map(m => `<option value="${m}"${m === (rule.method || 'GET') ? ' selected' : ''}>${m}</option>`).join('');
+    const bodyTypes = [['auto', '自动识别'], ['json', 'JSON'], ['form', '表单'], ['raw', '原样文本']]
+      .map(([value, label]) => `<option value="${value}"${value === (rule.bodyType || 'auto') ? ' selected' : ''}>${label}</option>`).join('');
+    extra = `<select id="ka-method-${idx}" class="ka-method" onchange="updateKeepaliveRule(${idx},'method',this.value)" title="签到请求方法">${methods}</select>`
+      + `<input id="ka-url-${idx}" class="ka-url" type="text" value="${attr(rule.url || '')}" placeholder="签到地址 https://…（可用 {{date}} {{ms}} 等占位）" onchange="updateKeepaliveRule(${idx},'url',this.value)"/>`
+      + `<input id="ka-keyword-${idx}" class="ka-keyword" type="text" value="${attr(rule.expectKeyword || '')}" placeholder="期望关键字（可空）" onchange="updateKeepaliveRule(${idx},'expectKeyword',this.value)"/>`
+      + `<div class="ka-payload">
+          <div class="ka-payload-head">
+            <span>请求体</span>
+            <select id="ka-bodytype-${idx}" class="ka-bodytype" onchange="updateKeepaliveRule(${idx},'bodyType',this.value)" title="自动识别：以 { 开头按 JSON，含 = 按表单，其余原样发送">${bodyTypes}</select>
+            <span class="ka-payload-hint">支持 {{unix}} {{ms}} {{date}} {{datetime}} {{iso}} {{yyyymmdd}} {{uuid}}</span>
+          </div>
+          <textarea id="ka-body-${idx}" class="ka-textarea" rows="3" placeholder='可空。例：{"sign":"{{date}}"} 或 user=me&sign={{ms}}' onchange="updateKeepaliveRule(${idx},'body',this.value)'>${esc(rule.body || '')}</textarea>
+          <div class="ka-payload-head">
+            <span>请求头</span>
+            <span class="ka-payload-hint">每行一个：Name: value（# 开头为注释，支持同样的占位符）</span>
+          </div>
+          <textarea id="ka-headers-${idx}" class="ka-textarea" rows="2" placeholder='User-Agent: Mozilla/5.0&#10;Referer: https://example.com/' onchange="updateKeepaliveRule(${idx},'headers',this.value)'>${esc(rule.headers || '')}</textarea>
+        </div>`;
   } else {
     extra = `<span class="ka-suffix">${KEEPALIVE_KIND_META.login.desc}</span>`;
   }
@@ -5388,6 +5503,14 @@ function syncKeepaliveRulesFromDom() {
     if (methodEl) rule.method = (methodEl.value || 'GET').toUpperCase();
     const kwEl = keepaliveRuleEl(idx, 'keyword');
     if (kwEl) rule.expectKeyword = kwEl.value.trim();
+    const bodyEl = keepaliveRuleEl(idx, 'body');
+    if (bodyEl) rule.body = bodyEl.value;
+    const bodyTypeEl = keepaliveRuleEl(idx, 'bodytype');
+    if (bodyTypeEl) rule.bodyType = bodyTypeEl.value || 'auto';
+    const headersEl = keepaliveRuleEl(idx, 'headers');
+    if (headersEl) rule.headers = headersEl.value;
+    const verifyEl = keepaliveRuleEl(idx, 'verify');
+    if (verifyEl) rule.verify = !!verifyEl.checked;
   });
 }
 
@@ -5434,6 +5557,10 @@ function collectKeepaliveRules() {
     url: (rule.url || '').trim(),
     method: (rule.method || 'GET').toUpperCase(),
     expectKeyword: (rule.expectKeyword || '').trim(),
+    body: rule.body || '',
+    bodyType: rule.bodyType || 'auto',
+    headers: rule.headers || '',
+    verify: rule.verify !== false,
   }));
 }
 
@@ -5555,7 +5682,13 @@ async function checkKeepaliveAccount() {
     target: g('target').trim(),
     user: g('keepaliveUser').trim(),
     pass: g('keepalivePass'),
+    impersonate: document.getElementById('f-impersonate').checked,
+    impersonateProfile: normalizeImpersonateProfile(g('impersonateProfile')),
+    sharedDeviceIdentity: document.getElementById('f-sharedDeviceIdentity').checked,
   };
+  const editedRules = collectKeepaliveRules();
+  const withHeaders = editedRules.find(function (r) { return r.headers && r.headers.trim(); });
+  body.headers = withHeaders ? withHeaders.headers : '';
   if (!body.target) { toast('请先填写上游地址', 'warn'); return; }
   if (!body.user) { toast('请先填写保号账号', 'warn'); return; }
   if (btn) { btn.disabled = true; btn.textContent = '测试中…'; }
@@ -5570,6 +5703,77 @@ async function checkKeepaliveAccount() {
     if (statusEl) statusEl.textContent = '';
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = '测试账号连通'; }
+  }
+}
+
+/* ── 保号规则：账号播放总结 ───────────────────────────────── */
+function kaSummaryItemLine(item) {
+  const parts = [];
+  if (item.seriesName && item.type === 'Episode') {
+    let title = item.seriesName;
+    if (item.seasonNumber || item.episodeNumber) title += ' S' + String(item.seasonNumber || 0).padStart(2, '0') + 'E' + String(item.episodeNumber || 0).padStart(2, '0');
+    if (item.name && item.name !== item.seriesName) title += ' · ' + item.name;
+    parts.push(title);
+  } else {
+    parts.push(item.name || '(未命名)');
+  }
+  const meta = [];
+  if (item.playCount) meta.push('播放 ' + item.playCount + ' 次');
+  if (item.runtimeTicks) meta.push('片长 ' + kaTicksLabel(item.runtimeTicks));
+  if (item.lastPlayedRaw) meta.push('最近 ' + item.lastPlayedRaw);
+  else if (item.lastPlayedTs) meta.push('最近 ' + new Date(Number(item.lastPlayedTs)).toLocaleString('zh-CN'));
+  return '<div class="ka-sum-item"><b>' + esc(parts.join('')) + '</b>' + (meta.length ? '<small>' + esc(meta.join(' · ')) + '</small>' : '') + '</div>';
+}
+
+function kaTicksLabel(ticks) {
+  const seconds = Math.floor(Number(ticks || 0) / 10000000);
+  if (seconds <= 0) return '0 秒';
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  if (h > 0) return h + ' 小时 ' + m + ' 分';
+  return m + ' 分';
+}
+
+function kaSummaryHtml(sum, days) {
+  if (!sum) return '<div class="ka-check-empty">没有返回数据</div>';
+  const head = [];
+  head.push('<strong>' + esc(sum.node || '节点') + '</strong>');
+  head.push('<span>近 ' + (Number(sum.days) || days) + ' 天</span>');
+  if (sum.deviceId) head.push('<span class="mono">设备 ' + esc(String(sum.deviceId).slice(0, 8)) + '</span>');
+  if (sum.user) head.push('<span>账号 ' + esc(sum.user) + '</span>');
+  if (sum.error) {
+    return '<div class="ka-check-head">' + head.join('') + '</div><div class="ka-sum-error">读取失败：' + esc(sum.error) + '</div>';
+  }
+  const stats = '已播 ' + (sum.playedItems || 0) + ' 条 · 累计 ' + (sum.totalPlays || 0) + ' 次 · 片长 ' + kaTicksLabel(sum.runtimeMillis * 10000);
+  const items = Array.isArray(sum.items) ? sum.items.slice(0, 20) : [];
+  const rows = items.map(kaSummaryItemLine).join('');
+  const more = (sum.items || []).length > items.length ? '<div class="ka-sum-more">另有 ' + ((sum.items || []).length - items.length) + ' 条未显示</div>' : '';
+  const empty = items.length ? '' : '<div class="ka-sum-error">近 ' + (Number(sum.days) || days) + ' 天上游没有任何播放记录 —— 按播放时长保号的话，这次不算成功。</div>';
+  return '<div class="ka-check-head">' + head.join('') + '</div><div class="ka-sum-stats">' + esc(stats) + '</div>' + empty + rows + more;
+}
+
+async function summarizeAccountPlayback() {
+  const btn = document.getElementById('kaSummaryBtn');
+  const box = document.getElementById('kaSummaryResult');
+  const g = (f) => { const el = document.getElementById('f-' + f); return el ? el.value : ''; };
+  const days = Math.max(1, Math.min(3650, parseInt(document.getElementById('kaSummaryDays').value || '30') || 30));
+  const name = g('name').trim();
+  if (!name) { toast('先保存节点，再读取播放总结', 'warn'); return; }
+  if (btn) { btn.disabled = true; btn.textContent = '读取中…'; }
+  try {
+    const r = await api('keepalive.summary', { node: name, days: days });
+    const sum = (r && r.summary) || null;
+    if (box) {
+      box.style.display = '';
+      box.innerHTML = kaSummaryHtml(sum, days);
+    }
+    if (!r || !r.ok) toast('读取失败：' + ((r && r.error) || '未知错误'), 'err');
+    else if (sum && sum.error) toast('上游返回错误：' + sum.error, 'err');
+    else toast('已读取近 ' + days + ' 天播放记录', 'ok');
+  } catch (e) {
+    if (box) { box.style.display = ''; box.innerHTML = '<div class="ka-check-empty">' + esc((e && e.message) || '请求失败') + '</div>'; }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '播放总结'; }
   }
 }
 

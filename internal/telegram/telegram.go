@@ -17,6 +17,7 @@ import (
 	"embyproxy/internal/localtime"
 	"embyproxy/internal/logging"
 	"embyproxy/internal/storage"
+	"embyproxy/internal/upstream"
 
 	"github.com/tidwall/gjson"
 )
@@ -25,7 +26,19 @@ type Service struct {
 	store *storage.Store
 	log   *logging.Logger
 	http  *http.Client
+	// summaries is the keepalive runner's upstream account summary, wired in by
+	// main. It stays an interface so this package never imports keepalive.
+	summaries SummaryProvider
 }
+
+// SummaryProvider reads what each node's account actually played upstream.
+type SummaryProvider interface {
+	AllNodeSummaries(ctx context.Context, nodes []storage.Node, days int) []upstream.NodeSummary
+	AllNodeSummariesRange(ctx context.Context, nodes []storage.Node, from, to time.Time) []upstream.NodeSummary
+}
+
+// SetSummaryProvider attaches the upstream account summary used by reports.
+func (s *Service) SetSummaryProvider(p SummaryProvider) { s.summaries = p }
 
 func New(store *storage.Store, log *logging.Logger) *Service {
 	return &Service{store: store, log: log, http: &http.Client{Timeout: 12 * time.Second}}
@@ -55,6 +68,88 @@ func (s *Service) Send(ctx context.Context, cfg storage.TGConfig, text string) e
 		return errors.New("消息内容为空")
 	}
 	text = withServerRemark(cfg.ServerRemark, text)
+	for i, chunk := range splitTelegramMessage(text, telegramMessageLimit) {
+		if len(chunk) == 0 {
+			continue
+		}
+		if err := s.sendChunk(ctx, cfg, chunk, i+1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// telegramMessageLimit is Telegram's per-message text limit (4096 characters).
+// A report with many nodes and media lines can exceed it, so the text is split
+// at line boundaries instead of being rejected by the Bot API.
+const telegramMessageLimit = 4096
+
+// splitTelegramMessage breaks text into chunks no longer than limit UTF-16 code
+// units (what the Bot API counts; an emoji costs 2), preferring the last
+// newline in the second half of the window so a line is not cut mid-way.
+func splitTelegramMessage(text string, limit int) []string {
+	if limit <= 0 {
+		limit = telegramMessageLimit
+	}
+	runes := []rune(text)
+	if utf16Units(runes) <= limit {
+		return []string{text}
+	}
+	out := make([]string, 0, len(runes)/limit+2)
+	for len(runes) > 0 {
+		if utf16Units(runes) <= limit {
+			out = append(out, string(runes))
+			break
+		}
+		units, cut, lastBreak := 0, 0, -1
+		for cut < len(runes) {
+			n := 1
+			if runes[cut] > 0xFFFF {
+				n = 2
+			}
+			if units+n > limit {
+				break
+			}
+			units += n
+			cut++
+			if runes[cut-1] == '\n' && units >= limit/2 {
+				lastBreak = cut
+			}
+		}
+		if lastBreak > 0 {
+			cut = lastBreak
+		}
+		if cut == 0 {
+			cut = 1 // a limit smaller than one surrogate pair: still make progress
+		}
+		if chunk := strings.TrimRight(string(runes[:cut]), "\n"); chunk != "" {
+			out = append(out, chunk)
+		}
+		runes = runes[cut:]
+		for len(runes) > 0 && runes[0] == '\n' {
+			runes = runes[1:]
+		}
+	}
+	return out
+}
+
+// utf16Units is the Bot API's length measure for text.
+func utf16Units(runes []rune) int {
+	n := 0
+	for _, r := range runes {
+		if r > 0xFFFF {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
+// sendChunk posts one already-split message; part is only used for the error.
+func (s *Service) sendChunk(ctx context.Context, cfg storage.TGConfig, text string, part int) error {
+	token := strings.TrimSpace(cfg.Token)
+	chat := strings.TrimSpace(cfg.Chat)
 	body, _ := json.Marshal(map[string]any{
 		"chat_id":                  chat,
 		"text":                     text,
@@ -85,10 +180,14 @@ func (s *Service) Send(ctx context.Context, cfg storage.TGConfig, text string) e
 	}
 	_ = json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&payload)
 	description := strings.TrimSpace(payload.Description)
-	if description == "" {
-		return fmt.Errorf("Telegram 返回 %d", res.StatusCode)
+	prefix := ""
+	if part > 1 {
+		prefix = fmt.Sprintf("第 %d 段：", part)
 	}
-	return fmt.Errorf("Telegram 返回 %d：%s%s", res.StatusCode, description, chatHint(res.StatusCode, description))
+	if description == "" {
+		return fmt.Errorf("Telegram 返回 %d%s", res.StatusCode, prefix)
+	}
+	return fmt.Errorf("Telegram 返回 %d：%s%s%s", res.StatusCode, prefix, description, chatHint(res.StatusCode, description))
 }
 
 // chatHint appends the actionable half of a Telegram error, because
@@ -237,20 +336,61 @@ func withServerRemark(remark, text string) string {
 
 const reportHeaderPrefix = "📊 Emby 播放日报 · "
 
+// reportSummaryPrefix heads every window longer than one day.
+const reportSummaryPrefix = "📊 Emby 播放总结 · "
+
+// clampReportDays keeps a requested window inside 1..3650 days.
+func clampReportDays(days int) int {
+	if days <= 0 {
+		return 1
+	}
+	if days > 3650 {
+		return 3650
+	}
+	return days
+}
+
 // BuildReport renders the daily report for the window ending at reportTime (HH:mm, local time) on now's day.
 func (s *Service) BuildReport(ctx context.Context, reportTime string, now int64) (string, error) {
+	return s.BuildRangeReport(ctx, reportTime, 1, now)
+}
+
+// BuildRangeReport renders the report for any window: 1 day (日报), 7 (周报),
+// 30 (月报) or whatever the operator asked for. The previous window of the same
+// length is compared against, so "7 天" is compared with the 7 days before it.
+func (s *Service) BuildRangeReport(ctx context.Context, reportTime string, days int, now int64) (string, error) {
+	// The upstream playback block is optional: an operator may want the report to
+	// stay about traffic only, and summarising costs one login per node.
+	include := true
+	if cfg, cfgErr := s.store.GetTGConfig(ctx); cfgErr == nil {
+		include = cfg.IncludeAccounts()
+	}
+	return s.BuildRangeReportWithAccounts(ctx, reportTime, days, now, include)
+}
+
+// BuildRangeReportWithAccounts renders a report with an explicit account-block
+// switch, so the panel's preview/test can honour the unsaved form instead of
+// the stored config.
+func (s *Service) BuildRangeReportWithAccounts(ctx context.Context, reportTime string, days int, now int64, includeAccounts bool) (string, error) {
+	days = clampReportDays(days)
 	if reportTime == "" {
 		reportTime = "00:00"
 	}
 	var hh, mm int
 	_, _ = fmt.Sscanf(reportTime, "%d:%d", &hh, &mm)
+	hh = clampInt(hh, 0, 23)
+	mm = clampInt(mm, 0, 59)
 
 	tNow := localtime.FromUnixMilli(now)
 	tReportToday := time.Date(tNow.Year(), tNow.Month(), tNow.Day(), hh, mm, 0, 0, localtime.Location())
+	if tNow.Before(tReportToday) {
+		// Before today's slot, the newest completed window ends at yesterday's.
+		tReportToday = tReportToday.AddDate(0, 0, -1)
+	}
 
 	endTime := tReportToday.UnixMilli()
-	tReportStart := tReportToday.AddDate(0, 0, -1)
-	tPreviousStart := tReportToday.AddDate(0, 0, -2)
+	tReportStart := tReportToday.AddDate(0, 0, -days)
+	tPreviousStart := tReportStart.AddDate(0, 0, -days)
 	startTime := tReportStart.UnixMilli()
 	yesterdayEndTime := startTime
 	yesterdayStartTime := tPreviousStart.UnixMilli()
@@ -278,10 +418,173 @@ func (s *Service) BuildReport(ctx context.Context, reportTime string, now int64)
 		}
 	}
 	period := reportPeriod{
-		Day:          tReportToday.Format("2006-01-02"),
+		Day:          reportWindowLabel(tReportStart, tReportToday, days),
 		CurrentRange: formatReportRange(tReportStart, tReportToday),
+		Header:       reportHeaderFor(tReportStart, tReportToday, days),
+		CompareLabel: reportCompareLabel(days),
 	}
-	return buildReportText(period, today, yesterday, nodeDisplay), nil
+	text := buildReportText(period, today, yesterday, nodeDisplay)
+	if includeAccounts {
+		if block := s.mediaReportBlock(ctx, tReportStart, tReportToday); block != "" {
+			text += "\n\n" + block
+		}
+	}
+	return text, nil
+}
+
+// clampInt bounds v to [lo, hi].
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// reportHeaderFor builds the first line of a report.
+func reportHeaderFor(start, end time.Time, days int) string {
+	if days <= 1 {
+		return reportHeaderPrefix + end.Format("2006-01-02")
+	}
+	return reportSummaryPrefix + reportWindowLabel(start, end, days)
+}
+
+// reportWindowLabel is the compact window label used in the header: a date for
+// one day, "MM-DD ~ MM-DD" otherwise (with years when the window crosses one,
+// which happens for a custom 365-day window around New Year).
+func reportWindowLabel(start, end time.Time, days int) string {
+	if days <= 1 {
+		return end.Format("2006-01-02")
+	}
+	startLayout, endLayout := "01-02", "01-02"
+	if start.Year() != end.Year() {
+		startLayout, endLayout = "2006-01-02", "2006-01-02"
+	}
+	return start.Format(startLayout) + " ~ " + end.Format(endLayout) + " · 近 " + strconv.Itoa(days) + " 天"
+}
+
+// reportCompareLabel names the previous window in the comparison block.
+func reportCompareLabel(days int) string {
+	if days <= 1 {
+		return "前一日"
+	}
+	return "上一周期"
+}
+
+// PreviewReport renders the report for an explicit window without sending it,
+// which is what the panel's "立即推送 / 预览" buttons use.
+func (s *Service) PreviewReport(ctx context.Context, days int, now int64) (string, error) {
+	cfg, err := s.store.GetTGConfig(ctx)
+	if err != nil {
+		return "", err
+	}
+	return s.BuildRangeReport(ctx, cfg.ReportTime, days, now)
+}
+
+// SendReport renders and sends a report for the requested window right now.
+func (s *Service) SendReport(ctx context.Context, days int, now int64) (string, error) {
+	cfg, err := s.store.GetTGConfig(ctx)
+	if err != nil {
+		return "", err
+	}
+	days = clampReportDays(days)
+	text, err := s.BuildRangeReport(ctx, cfg.ReportTime, days, now)
+	if err != nil {
+		return "", err
+	}
+	if err := s.Send(ctx, cfg, text); err != nil {
+		return text, err
+	}
+	return text, nil
+}
+
+// mediaReportBlock renders what each keepalive account actually played upstream:
+// names, counts and when. It is the half of the report that answers "did my
+// keepalive account really watch something?" instead of counting proxies.
+func (s *Service) mediaReportBlock(ctx context.Context, from, to time.Time) string {
+	if s.summaries == nil {
+		return ""
+	}
+	nodes, err := s.store.ListNodes(ctx, "admin")
+	if err != nil {
+		return ""
+	}
+	candidates := make([]storage.Node, 0, len(nodes))
+	display := map[string]string{}
+	for _, node := range nodes {
+		if strings.TrimSpace(node.KeepaliveUser) == "" || node.KeepalivePass == "" {
+			continue
+		}
+		candidates = append(candidates, node)
+		name := strings.TrimSpace(node.DisplayName)
+		if name == "" {
+			name = node.Name
+		}
+		display[strings.ToLower(node.Name)] = name
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
+	sums := s.summaries.AllNodeSummariesRange(ctx, candidates, from, to)
+	if len(sums) == 0 {
+		return ""
+	}
+	lines := []string{"🎬 账号播放（上游记录）"}
+	for _, sum := range sums {
+		name := display[strings.ToLower(sum.Node)]
+		if name == "" {
+			name = sum.Node
+		}
+		switch {
+		case sum.Error != "":
+			lines = append(lines, "   "+name+"：读取失败 — "+sum.Error)
+		case sum.PlayedItems == 0:
+			lines = append(lines, "   "+name+"：本周期上游无播放记录 ⚠️")
+		default:
+			lines = append(lines, fmt.Sprintf("   %s：%d 条 · 累计播放 %d 次 · 片长 %s",
+				name, sum.PlayedItems, sum.TotalPlays, formatPlaybackDuration(sum.RuntimeMillis)))
+			shown := 0
+			for _, item := range sum.Items {
+				if shown >= 3 {
+					break
+				}
+				shown++
+				detail := "      · " + formatMediaTitle(item)
+				if item.LastPlayedTS > 0 {
+					detail += " · " + localtime.FormatUnixMilli(item.LastPlayedTS, "01-02 15:04")
+				}
+				lines = append(lines, detail)
+			}
+			if sum.PlayedItems > shown {
+				lines = append(lines, fmt.Sprintf("      · 另有 %d 条", sum.PlayedItems-shown))
+			}
+			if sum.LastPlayedTS > 0 {
+				lines = append(lines, "      最近播放："+localtime.FormatUnixMilli(sum.LastPlayedTS, "2006-01-02 15:04"))
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// formatMediaTitle names one played item the way a viewer would say it.
+func formatMediaTitle(item upstream.PlayedItem) string {
+	title := strings.TrimSpace(item.Name)
+	if item.Type != "Episode" || strings.TrimSpace(item.SeriesName) == "" {
+		if title == "" {
+			return "(未命名)"
+		}
+		return title
+	}
+	out := strings.TrimSpace(item.SeriesName)
+	if item.SeasonNumber > 0 || item.EpisodeNumber > 0 {
+		out += fmt.Sprintf(" S%02dE%02d", item.SeasonNumber, item.EpisodeNumber)
+	}
+	if title != "" && title != item.SeriesName {
+		out += " · " + title
+	}
+	return out
 }
 
 func (s *Service) CheckAndSendReport(ctx context.Context) error {
@@ -305,22 +608,76 @@ func (s *Service) CheckAndSendReport(ctx context.Context) error {
 	if cnt >= 1 {
 		return nil
 	}
-	text, err := s.BuildReport(ctx, cfg.ReportTime, now)
+	days := cfg.ReportDaysOrDefault()
+	// The cadence is tracked per window length, so switching 7 -> 30 days does
+	// not stay suppressed by the previous window's last send day.
+	lastKey := "report:lastDay:" + strconv.Itoa(days)
+	lastDay := strings.TrimSpace(mustKVGet(ctx, kv, lastKey))
+	// A 7-day report is a weekly push, a 30-day report a monthly one: without
+	// this gate the scheduler would send a "近 7 天" digest every morning.
+	if days > 1 && !reportDue(day, days, lastDay) {
+		return nil
+	}
+	text, err := s.BuildRangeReport(ctx, cfg.ReportTime, days, now)
 	if err != nil {
 		return err
 	}
 	if err := s.Send(ctx, cfg, text); err != nil {
-		s.log.Warn("telegram", "daily report send failed", map[string]any{"event": "dailyReportSendFailed", "day": day, "error": err.Error()})
+		s.log.Warn("telegram", "report send failed", map[string]any{"event": "dailyReportSendFailed", "day": day, "error": err.Error()})
 		return nil
 	}
 	_ = kv.Put(ctx, cntKey, "1")
-	s.log.Debug("telegram", "daily report sent", map[string]any{"event": "dailyReportSent", "day": day, "count": 1})
+	_ = kv.Put(ctx, lastKey, day)
+	s.log.Debug("telegram", "report sent", map[string]any{"event": "dailyReportSent", "day": day, "days": days})
 	return nil
+}
+
+// reportDue reports whether a scheduled multi-day report is due on day. The
+// stored last scheduled send day is compared in the configured time zone; a
+// missing or unreadable value means "send now", so a fresh install or a manual
+// KV reset does not silently postpone the report.
+func reportDue(day string, days int, lastDay string) bool {
+	if days <= 1 {
+		return true
+	}
+	if strings.TrimSpace(lastDay) == "" {
+		return true
+	}
+	loc := localtime.Location()
+	today, err := time.ParseInLocation("2006-01-02", day, loc)
+	if err != nil {
+		return true
+	}
+	last, err := time.ParseInLocation("2006-01-02", strings.TrimSpace(lastDay), loc)
+	if err != nil {
+		return true
+	}
+	return !today.Before(last.AddDate(0, 0, days))
 }
 
 type reportPeriod struct {
 	Day          string
 	CurrentRange string
+	// Header overrides the first line; empty means "日报 + Day".
+	Header string
+	// CompareLabel names the previous window ("前一日" / "上一周期").
+	CompareLabel string
+}
+
+// header renders the first line of the report.
+func (p reportPeriod) header() string {
+	if strings.TrimSpace(p.Header) != "" {
+		return p.Header
+	}
+	return reportHeaderPrefix + p.Day
+}
+
+// compareLabel renders the comparison caption.
+func (p reportPeriod) compareLabel() string {
+	if strings.TrimSpace(p.CompareLabel) != "" {
+		return p.CompareLabel
+	}
+	return "前一日"
 }
 
 func buildReportText(period reportPeriod, today, yesterday summary, nodeDisplay map[string]string) string {
@@ -328,7 +685,7 @@ func buildReportText(period reportPeriod, today, yesterday summary, nodeDisplay 
 		return buildEmptyDayReport(period, today, yesterday)
 	}
 	lines := []string{
-		reportHeaderPrefix + period.Day,
+		period.header(),
 		"",
 		"🕒 统计周期",
 		"   " + period.CurrentRange,
@@ -340,7 +697,7 @@ func buildReportText(period reportPeriod, today, yesterday summary, nodeDisplay 
 	if today.Errors > 0 {
 		lines = append(lines, fmt.Sprintf("   ⚠️ 播放出错：%d 次", today.Errors))
 	}
-	lines = appendComparison(lines, today, yesterday, true)
+	lines = appendComparison(lines, period.compareLabel(), today, yesterday, true)
 	if entries := rankEntries(today.NodeMap, today.Plays, nodeDisplay); len(entries) > 0 {
 		lines = append(lines, "", "🏆 节点排行:")
 		lines = append(lines, entries...)
@@ -354,7 +711,7 @@ func buildReportText(period reportPeriod, today, yesterday summary, nodeDisplay 
 
 func buildEmptyDayReport(period reportPeriod, today, yesterday summary) string {
 	lines := []string{
-		reportHeaderPrefix + period.Day,
+		period.header(),
 		"",
 		"🕒 统计周期",
 		"   " + period.CurrentRange,
@@ -362,7 +719,7 @@ func buildEmptyDayReport(period reportPeriod, today, yesterday summary) string {
 		"📭 本周期无播放",
 	}
 	if hasPlaybackActivity(yesterday) {
-		lines = appendComparison(lines, today, yesterday, false)
+		lines = appendComparison(lines, period.compareLabel(), today, yesterday, false)
 	}
 	return strings.Join(lines, "\n")
 }
@@ -371,7 +728,7 @@ func hasPlaybackActivity(s summary) bool {
 	return s.Plays != 0 || s.PlaybackMillis != 0 || s.Sessions != 0 || s.InboundBytes != 0 || s.OutboundBytes != 0
 }
 
-func appendComparison(lines []string, current, previous summary, includeErrors bool) []string {
+func appendComparison(lines []string, label string, current, previous summary, includeErrors bool) []string {
 	lines = append(lines, "")
 	if current.Plays == previous.Plays &&
 		current.PlaybackMillis == previous.PlaybackMillis &&
@@ -379,9 +736,10 @@ func appendComparison(lines []string, current, previous summary, includeErrors b
 		current.InboundBytes == previous.InboundBytes &&
 		current.OutboundBytes == previous.OutboundBytes &&
 		(!includeErrors || current.Errors == previous.Errors) {
-		return append(lines, "📈 较前一日  无变化")
+		return append(lines, "📈 较"+label+"  无变化")
 	}
-	comparison := fmt.Sprintf("📈 较前一日  播放 %s · 会话 %s",
+	comparison := fmt.Sprintf("📈 较%s  播放 %s · 会话 %s",
+		label,
 		formatSignedInt(current.Plays-previous.Plays),
 		formatSignedInt(current.Sessions-previous.Sessions))
 	if includeErrors && current.Errors != previous.Errors {

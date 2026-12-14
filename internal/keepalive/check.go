@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"embyproxy/internal/storage"
+	"embyproxy/internal/upstream"
 
 	"github.com/tidwall/gjson"
 )
@@ -31,41 +32,56 @@ type CheckStep struct {
 // step at a time, so a failing keepalive run points at the broken hop instead of
 // returning one opaque error.
 type CheckReport struct {
-	OK     bool        `json:"ok"`
-	Target string      `json:"target"`
-	Steps  []CheckStep `json:"steps"`
-	Error  string      `json:"error,omitempty"`
-	UserID string      `json:"userId,omitempty"`
-	Items  int         `json:"items"`
+	OK       bool        `json:"ok"`
+	Target   string      `json:"target"`
+	Steps    []CheckStep `json:"steps"`
+	Error    string      `json:"error,omitempty"`
+	UserID   string      `json:"userId,omitempty"`
+	Items    int         `json:"items"`
+	DeviceID string      `json:"deviceId,omitempty"`
+	Profile  string      `json:"profile,omitempty"`
 }
 
 // CheckAccount walks reachability -> login -> library access for one node.
 // It never writes state and never returns the token or the password.
 func (r *Runner) CheckAccount(ctx context.Context, node storage.Node) CheckReport {
-	report := CheckReport{Target: nodeTarget(node), Steps: make([]CheckStep, 0, 3)}
+	return r.CheckAccountWithHeaders(ctx, node, "")
+}
+
+// CheckAccountWithHeaders is CheckAccount plus the rule's own headers, so the
+// panel can verify a site that only answers requests carrying a Referer or a
+// cookie before the operator saves the rule.
+func (r *Runner) CheckAccountWithHeaders(ctx context.Context, node storage.Node, rawHeaders string) CheckReport {
+	c := r.clientFor(node, storage.KeepaliveRule{Headers: rawHeaders})
+	report := CheckReport{Target: c.Target(), Steps: make([]CheckStep, 0, 3)}
+	snap := c.Identity()
+	if snap.DeviceID != "" {
+		report.DeviceID = snap.DeviceID
+		report.Profile = snap.Label
+	}
 	if report.Target == "" {
 		report.Error = "节点未配置上游地址"
 		return report
 	}
-	report.Steps = append(report.Steps, r.checkReachable(ctx, report.Target))
+	report.Steps = append(report.Steps, r.checkReachable(ctx, c))
 	if !report.Steps[0].OK {
 		report.Error = report.Steps[0].Detail
 		return report
 	}
 	if strings.TrimSpace(node.KeepaliveUser) == "" || node.KeepalivePass == "" {
-		step := CheckStep{Name: "账号登录", Status: "", Detail: "未配置保号账号或密码"}
+		step := CheckStep{Name: "账号登录", Detail: "未配置保号账号或密码"}
 		report.Steps = append(report.Steps, step)
 		report.Error = step.Detail
 		return report
 	}
-	loginStep, sess := r.checkLogin(ctx, node)
+	loginStep, sess := r.checkLogin(ctx, c, node)
 	report.Steps = append(report.Steps, loginStep)
 	if !loginStep.OK {
 		report.Error = loginStep.Detail
 		return report
 	}
 	report.UserID = sess.UserID
-	itemStep, count := r.checkLibrary(ctx, report.Target, sess)
+	itemStep, count := r.checkLibrary(ctx, c, sess)
 	report.Steps = append(report.Steps, itemStep)
 	report.Items = count
 	report.OK = true
@@ -74,10 +90,10 @@ func (r *Runner) CheckAccount(ctx context.Context, node storage.Node) CheckRepor
 
 // checkReachable asks for the public server info: cheap, unauthenticated, and it
 // proves DNS, TLS and the path prefix in one request.
-func (r *Runner) checkReachable(ctx context.Context, target string) CheckStep {
+func (r *Runner) checkReachable(ctx context.Context, c *upstream.Client) CheckStep {
 	step := CheckStep{Name: "上游连通"}
 	started := time.Now()
-	code, payload, err := r.doJSON(ctx, http.MethodGet, target+"/System/Info/Public", "", "", nil)
+	code, payload, err := c.Request(ctx, http.MethodGet, "/System/Info/Public", nil, "", nil, "")
 	step.Ms = time.Since(started).Milliseconds()
 	if err != nil {
 		step.Detail = "连接失败: " + err.Error()
@@ -106,40 +122,34 @@ func (r *Runner) checkReachable(ctx context.Context, target string) CheckStep {
 
 // checkLogin performs the real AuthenticateByName call and turns the outcome
 // into a step plus a usable session.
-func (r *Runner) checkLogin(ctx context.Context, node storage.Node) (CheckStep, embySession) {
+func (r *Runner) checkLogin(ctx context.Context, c *upstream.Client, node storage.Node) (CheckStep, embySession) {
 	step := CheckStep{Name: "账号登录"}
-	target := nodeTarget(node)
 	started := time.Now()
-	body := map[string]string{"Username": node.KeepaliveUser, "Pw": node.KeepalivePass}
-	code, payload, err := r.doJSON(ctx, http.MethodPost, target+"/Users/AuthenticateByName", embyAuthHeader(node), "", body)
+	sess, code, payload, err := c.Authenticate(ctx, node.KeepaliveUser, node.KeepalivePass)
 	step.Ms = time.Since(started).Milliseconds()
+	step.Status = fmt.Sprintf("HTTP %d", code)
 	if err != nil {
 		step.Detail = "登录请求失败: " + err.Error()
 		return step, embySession{}
 	}
-	step.Status = fmt.Sprintf("HTTP %d", code)
 	if code < 200 || code > 299 {
 		step.Detail = loginHint(code, payload)
 		return step, embySession{}
 	}
-	token := strings.TrimSpace(gjson.GetBytes(payload, "AccessToken").String())
-	if token == "" {
-		step.Detail = "登录响应缺少 AccessToken: " + excerpt(payload)
-		return step, embySession{}
-	}
-	user := strings.TrimSpace(gjson.GetBytes(payload, "User.Name").String())
-	userID := strings.TrimSpace(gjson.GetBytes(payload, "User.Id").String())
 	step.Detail = "登录成功"
-	if user != "" {
-		step.Detail += "（" + user + "）"
+	if sess.UserName != "" {
+		step.Detail += "（" + sess.UserName + "）"
+	}
+	if note := identityNote(c); note != "" {
+		step.Detail += " " + note
 	}
 	step.OK = true
-	return step, embySession{Token: token, UserID: userID}
+	return step, embySession{Token: sess.Token, UserID: sess.UserID, UserName: sess.UserName}
 }
 
 // checkLibrary is informational: a login-only keepalive does not need a library,
 // but a play rule does, and this is where an empty library shows up.
-func (r *Runner) checkLibrary(ctx context.Context, target string, sess embySession) (CheckStep, int) {
+func (r *Runner) checkLibrary(ctx context.Context, c *upstream.Client, sess embySession) (CheckStep, int) {
 	step := CheckStep{Name: "媒体库", Info: true}
 	query := url.Values{}
 	query.Set("Recursive", "true")
@@ -147,12 +157,19 @@ func (r *Runner) checkLibrary(ctx context.Context, target string, sess embySessi
 	query.Set("Limit", fmt.Sprintf("%d", checkItemSampleHowMany))
 	query.Set("Fields", "RunTimeTicks")
 	query.Set("api_key", sess.Token)
-	endpoint := target + "/Items"
+	endpoint := "/Items"
 	if sess.UserID != "" {
-		endpoint = target + "/Users/" + url.PathEscape(sess.UserID) + "/Items"
+		endpoint = upstream.UserItemsPath(sess.UserID)
 	}
 	started := time.Now()
-	code, payload, err := r.doJSON(ctx, http.MethodGet, endpoint+"?"+query.Encode(), "", sess.Token, nil)
+	code, payload, err := c.Request(ctx, http.MethodGet, endpoint, query, sess.Token, nil, "")
+	if err == nil && (code < 200 || code > 299) && endpoint != "/Items" {
+		// Some forks only expose the global listing; the play rule falls back to
+		// it, so the diagnosis must probe the same shape or it would report a
+		// failure the play rule does not hit.
+		query.Set("UserId", sess.UserID)
+		code, payload, err = c.Request(ctx, http.MethodGet, "/Items", query, sess.Token, nil, "")
+	}
 	step.Ms = time.Since(started).Milliseconds()
 	if err != nil {
 		step.Detail = "媒体列表请求失败: " + err.Error()
