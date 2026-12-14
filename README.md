@@ -570,8 +570,13 @@ PROXY_SPLICE=on go test ./internal/proxy -run 'Splice|Stress' -v
 ```
 
 CI（`.github/workflows/ci.yml`）在 ubuntu 与 windows 上各跑一遍 `vet/build/test`，
-Linux 额外跑 splice 专项；打 tag 即触发 Release：六个平台的压缩包 + `sha256sums.txt`
-+ 多架构镜像 `ghcr.io/chenglukas/embyproxy:<tag>` 与 `:latest`。
+Linux 额外跑 splice 专项；打 tag 即触发 Release：7 个平台的压缩包（Linux x64 / x86 /
+arm64 / armv7、Windows x64 / x86 / arm64）+ `sha256sums.txt` + 多架构镜像
+`ghcr.io/chenglukas/embyproxy:<tag>` 与 `:latest`。
+
+Release 正文由 `.github/release-notes-template.md` 渲染（署名、镜像地址、二进制用法
+是固定的），末尾自动追加「上一个 tag 到本次 tag」的提交列表与完整对比链接，所以
+发版只需要打 tag，不用手写正文。
 
 ```bash
 # 本地构建镜像，并验证二进制自报版本
