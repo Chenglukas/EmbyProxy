@@ -661,6 +661,10 @@ func (h *Handler) dispatch(ctx context.Context, uid, action string, body map[str
 		return h.tgSet(ctx, body), http.StatusOK
 	case "tg.test":
 		return h.tgTest(ctx, body)
+	case "tg.getMe":
+		return h.tgGetMe(ctx, body), http.StatusOK
+	case "tg.chats":
+		return h.tgChats(ctx, body), http.StatusOK
 	case "config.get":
 		cfg, err := h.store.GetSystemConfig(ctx, h.defaultSystemConfig())
 		if err != nil {
@@ -671,6 +675,8 @@ func (h *Handler) dispatch(ctx context.Context, uid, action string, body map[str
 		return h.configSet(ctx, body), http.StatusOK
 	case "keepalive.test":
 		return h.keepaliveTest(ctx, body)
+	case "keepalive.check":
+		return h.keepaliveCheck(ctx, uid, body), http.StatusOK
 	case "stats.get":
 		days := clamp(intValue(body["days"], 7), 1, 30)
 		stats, err := h.store.GetPlayStats(ctx, days)
@@ -1292,21 +1298,52 @@ func (h *Handler) tgSet(ctx context.Context, body map[string]any) map[string]any
 	return ok()
 }
 
+// tgConfigFromBody prefers the unsaved form values over the stored config, so the
+// modal can verify what is typed before it is saved.
+func (h *Handler) tgConfigFromBody(ctx context.Context, body map[string]any) (storage.TGConfig, string) {
+	if cfgMap := mapFromAny(body["config"]); cfgMap != nil {
+		return parseTGConfig(cfgMap)
+	}
+	stored, err := h.store.GetTGConfig(ctx)
+	if err != nil {
+		return storage.TGConfig{}, err.Error()
+	}
+	return stored, ""
+}
+
+// tgGetMe validates the bot token on its own. When a send fails, this is what
+// separates "token is wrong" from "chat is wrong".
+func (h *Handler) tgGetMe(ctx context.Context, body map[string]any) map[string]any {
+	cfg, errMsg := h.tgConfigFromBody(ctx, body)
+	if errMsg != "" {
+		return fail(errMsg)
+	}
+	info, err := h.telegram.GetMe(ctx, cfg)
+	if err != nil {
+		return fail(err.Error())
+	}
+	return map[string]any{"ok": true, "bot": info}
+}
+
+// tgChats lists the chats that recently messaged the bot, so the numeric chat id
+// can be picked instead of guessed.
+func (h *Handler) tgChats(ctx context.Context, body map[string]any) map[string]any {
+	cfg, errMsg := h.tgConfigFromBody(ctx, body)
+	if errMsg != "" {
+		return fail(errMsg)
+	}
+	chats, err := h.telegram.RecentChats(ctx, cfg)
+	if err != nil {
+		return fail(err.Error())
+	}
+	return map[string]any{"ok": true, "chats": chats, "count": len(chats)}
+}
+
 // tgTest sends a sample report. A submitted config (the unsaved form) takes precedence over the stored one.
 func (h *Handler) tgTest(ctx context.Context, body map[string]any) (map[string]any, int) {
-	var cfg storage.TGConfig
-	if cfgMap := mapFromAny(body["config"]); cfgMap != nil {
-		parsed, errMsg := parseTGConfig(cfgMap)
-		if errMsg != "" {
-			return fail(errMsg), http.StatusOK
-		}
-		cfg = parsed
-	} else {
-		stored, err := h.store.GetTGConfig(ctx)
-		if err != nil {
-			return fail(err.Error()), http.StatusInternalServerError
-		}
-		cfg = stored
+	cfg, errMsg := h.tgConfigFromBody(ctx, body)
+	if errMsg != "" {
+		return fail(errMsg), http.StatusOK
 	}
 	if cfg.Token == "" || cfg.Chat == "" {
 		return fail("请先填写 Bot Token 和 Chat ID"), http.StatusOK
@@ -1344,10 +1381,18 @@ func parseTGConfig(cfgMap map[string]any) (storage.TGConfig, string) {
 	if len([]rune(serverRemark)) > telegramServerRemarkMaxRunes {
 		return storage.TGConfig{}, fmt.Sprintf("服务器备注不能超过 %d 个字符", telegramServerRemarkMaxRunes)
 	}
+	apiBase := strings.TrimRight(strings.TrimSpace(asString(cfgMap["apiBase"])), "/")
+	if apiBase != "" {
+		u, err := url.Parse(apiBase)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return storage.TGConfig{}, "Telegram API 域名不合法（需以 http:// 或 https:// 开头）"
+		}
+	}
 	return storage.TGConfig{
 		Enabled:       validators.ToBool(cfgMap["enabled"]),
 		Token:         strings.TrimSpace(asString(cfgMap["token"])),
 		Chat:          strings.TrimSpace(asString(cfgMap["chat"])),
+		APIBase:       apiBase,
 		ServerRemark:  serverRemark,
 		ReportEnabled: boolValue(cfgMap, "reportEnabled", validators.ToBool(cfgMap["enabled"])),
 		ReportTime:    reportTime,
@@ -1979,6 +2024,63 @@ func (h *Handler) handleKeepaliveRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": res.Status, "detail": res.Detail})
 }
 
+// keepaliveCheck diagnoses the keepalive account of a node: reachability, login
+// and library visibility, one step at a time. Nothing is saved, so the node
+// editor can test unsaved values before committing them.
+//
+// POST /admin/api/keepalive/check {"node":"...","target":"...","user":"...","pass":"..."}
+func (h *Handler) keepaliveCheck(ctx context.Context, uid string, body map[string]any) map[string]any {
+	if h.keeper == nil {
+		return fail("保号引擎未初始化")
+	}
+	node, errMsg := h.keepaliveTargetNode(ctx, uid, body)
+	if errMsg != "" {
+		return fail(errMsg)
+	}
+	report := h.keeper.CheckAccount(ctx, node)
+	out := map[string]any{"ok": report.OK, "report": report}
+	if !report.OK {
+		out["error"] = report.Error
+	}
+	return out
+}
+
+// keepaliveTargetNode prefers the unsaved editor values and backfills whatever
+// the editor left blank from the stored node, because the editor keeps the saved
+// password invisible: an empty field there means "unchanged", not "no password".
+func (h *Handler) keepaliveTargetNode(ctx context.Context, uid string, body map[string]any) (storage.Node, string) {
+	node := storage.Node{
+		Name:          validators.NormalizeName(asString(body["node"])),
+		Target:        strings.TrimSpace(asString(body["target"])),
+		KeepaliveUser: strings.TrimSpace(asString(body["user"])),
+		KeepalivePass: asString(body["pass"]),
+	}
+	var stored *storage.Node
+	if node.Name != "" {
+		if s, err := h.store.GetNode(ctx, uid, node.Name); err == nil {
+			stored = s
+		}
+	}
+	if stored != nil {
+		if node.Target == "" {
+			node.Target = stored.Target
+		}
+		if node.KeepaliveUser == "" {
+			node.KeepaliveUser = stored.KeepaliveUser
+		}
+		if node.KeepalivePass == "" {
+			node.KeepalivePass = stored.KeepalivePass
+		}
+	}
+	if node.Target == "" {
+		return storage.Node{}, "请先填写上游地址"
+	}
+	if node.Name == "" {
+		node.Name = "check"
+	}
+	return node, ""
+}
+
 // handleKeepaliveState returns every stored rule state.
 //
 // GET /admin/api/keepalive/state
@@ -1998,7 +2100,7 @@ func (h *Handler) handleKeepaliveState(w http.ResponseWriter, r *http.Request) {
 		}
 		return out[i].RuleID < out[j].RuleID
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"states": out})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "states": out})
 }
 
 // pruneKeepaliveStates drops the run history of rules removed from a node.

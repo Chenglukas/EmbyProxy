@@ -110,6 +110,37 @@ input[type=search], select, textarea {
   transition: border-color 120ms ease, box-shadow 120ms ease;
 }
 input[type=number], input[type=time] { font-variant-numeric: tabular-nums; }
+/* Kill the native UA chrome: without this, number/time/search inputs grow a
+   spinner, a clock picker button and a clear cross on hover and suddenly look
+   like an OS widget instead of the panel's own fields. */
+input[type=number] {
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+input[type=number]::-webkit-outer-spin-button,
+input[type=number]::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  appearance: none;
+  margin: 0;
+  height: auto;
+}
+input[type=search] { appearance: none; }
+input[type=search]::-webkit-search-cancel-button,
+input[type=search]::-webkit-search-decoration,
+input[type=search]::-webkit-search-results-button { -webkit-appearance: none; appearance: none; }
+input[type=time] { appearance: none; }
+input[type=time]::-webkit-calendar-picker-indicator {
+  opacity: .45;
+  width: 13px;
+  height: 13px;
+  margin-left: 4px;
+  padding: 0;
+  cursor: pointer;
+  transition: opacity 120ms ease;
+}
+input[type=time]:hover::-webkit-calendar-picker-indicator { opacity: .8; }
+input[type=time]::-webkit-datetime-edit { padding: 0; }
+input[type=time]::-webkit-datetime-edit-fields-wrapper { background: transparent; }
 input:hover, select:hover, textarea:hover { border-color: #d8d4cb; }
 input:focus, select:focus, textarea:focus {
   outline: none;
@@ -118,7 +149,16 @@ input:focus, select:focus, textarea:focus {
 }
 input::placeholder, textarea::placeholder { color: #a9a49c; }
 textarea { resize: vertical; min-height: 76px; line-height: 1.6; }
-select { appearance: none; background-image: none; padding-right: 24px; position: relative; }
+/* appearance:none kills the native caret, so draw our own — otherwise every
+   select in the panel looks like a plain box with no affordance. */
+select {
+  appearance: none;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'><path d='M1 1l4 4 4-4' fill='none' stroke='%23807b72' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  padding-right: 24px;
+  position: relative;
+}
 
 input[type=checkbox] {
   appearance: none;
@@ -295,7 +335,12 @@ input[type=checkbox]:disabled { opacity: .45; cursor: not-allowed; }
 .rail-version.has-build { color: var(--ink-2); }
 
 /* content surface */
-.ops-surface { min-width: 0; display: flex; flex-direction: column; }
+/* The shell is a grid whose row must not grow with its content: a log page with
+   hundreds of lines used to stretch the row, and because .logs-deck is
+   overflow:hidden the extra lines were clipped with no way to scroll to them.
+   min-height:0 lets the row stay at viewport height and the inner panes scroll. */
+.ops-surface { min-width: 0; min-height: 0; flex: 1 1 0; display: flex; flex-direction: column; }
+.shell { grid-template-rows: minmax(0, 1fr); }
 
 .ops-head {
   height: 52px;
@@ -411,6 +456,20 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
   border-collapse: collapse;
   table-layout: fixed;
 }
+/* The stats table sits inside a plain <div class="data-table">, so the table
+   rules above never reach it and it collapses to its content width. Give it its
+   own width contract plus per-column widths that fit the header labels. */
+#statsTable { width: 100%; border-collapse: collapse; table-layout: fixed; }
+#statsTable th:nth-child(1), #statsTable td:nth-child(1) { width: 104px; }
+#statsTable th:nth-child(2), #statsTable td:nth-child(2) { width: 152px; }
+#statsTable th:nth-child(3), #statsTable td:nth-child(3) { width: 136px; }
+#statsTable th:nth-child(4), #statsTable td:nth-child(4) { width: 260px; }
+#statsTable th:nth-child(5), #statsTable td:nth-child(5),
+#statsTable th:nth-child(6), #statsTable td:nth-child(6) { width: 92px; }
+#statsTable th:nth-child(7), #statsTable td:nth-child(7) { width: 108px; }
+#statsTable th:nth-child(8), #statsTable td:nth-child(8),
+#statsTable th:nth-child(9), #statsTable td:nth-child(9) { width: 112px; }
+#statsTable tbody td { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .node-table th:nth-child(1), .node-table td:nth-child(1) { width: 78px; }
 .node-table th:nth-child(2), .node-table td:nth-child(2) { width: 170px; }
 .node-table th:nth-child(4), .node-table td:nth-child(4) { width: 124px; }
@@ -636,12 +695,20 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
 .log-search { min-width: 200px; }
 .log-level-filter { max-width: 110px; }
 .log-switch { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); cursor: pointer; }
-.log-page-jump { display: inline-flex; align-items: center; gap: 4px; }
-.log-page-input { width: 58px; text-align: center; padding: 5px 4px; font-variant-numeric: tabular-nums; }
-.log-page-total { font-size: 11.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
-.log-console-wrap { position: relative; flex: 1; min-height: 320px; display: flex; }
+.log-page-jump { display: inline-flex; align-items: center; gap: 4px; flex: none; white-space: nowrap; }
+/* The global `input[type="number"]{width:100%}` rule outranks a bare class, which
+   blew the page box up to the wrapper width and shoved "/ 12" and 跳转 on top of
+   复制/清空. Two-class specificity wins it back. */
+.log-page-jump .log-page-input { width: 58px; flex: 0 0 58px; text-align: center; padding: 5px 4px; font-variant-numeric: tabular-nums; }
+.log-page-total { font-size: 11.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; }
+/* min-height used to be 320px: on a short viewport the fixed floor overflowed
+   the deck, which is overflow:hidden, so the log list was simply clipped and
+   could not be scrolled. Let the console take exactly the leftover height and
+   scroll inside itself. */
+.log-console-wrap { position: relative; flex: 1 1 auto; min-height: 0; display: flex; }
 .log-console {
   flex: 1;
+  min-height: 0;
   overflow: auto;
   background: var(--surface);
   border: 1px solid var(--line);
@@ -751,6 +818,8 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
   border-radius: var(--r);
   box-shadow: 0 12px 32px rgba(35, 33, 30, .14);
 }
+/* 节点表单字段多，给规则行留出横向空间 */
+.sheet-node { max-width: 760px; }
 /* 标题栏与底部操作条吸顶/吸底：长表单滚动时头尾始终可见 */
 .sheet > .sheet-head {
   position: sticky;
@@ -1049,21 +1118,84 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
 }
 .ka-rule:last-of-type { border-bottom: 0; }
 .ka-rule-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.ka-rule-line .ka-kind { width: 96px; flex: none; }
+.ka-rule-line .ka-kind { width: 92px; flex: none; padding-right: 20px; }
 .ka-rule-line .ka-enable { flex: none; }
 .ka-rule-line .ka-every-wrap { display: inline-flex; align-items: center; gap: 4px; flex: none; }
-.ka-rule-line .ka-every { width: 52px; text-align: center; }
+.ka-rule-line .ka-every { width: 46px; text-align: center; }
 .ka-rule-line .ka-at { width: 106px; flex: none; }
 .ka-rule-line .ka-rule-id { flex: none; font-size: 11px; color: var(--ink-3); }
 .ka-rule-line .ka-rule-state { flex: 0 1 auto; min-width: 0; font-size: 11.5px; color: var(--ink-3); max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ka-rule-line .ka-actions { margin-left: auto; display: flex; align-items: center; gap: 4px; flex: none; }
 .ka-rule-params { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+/* meta row: state first, then the kind-specific parameters */
+.ka-rule-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 5px; }
+.ka-rule-meta .ka-rule-state { flex: none; min-width: 96px; max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--ink-3); }
+.ka-rule-meta .ka-sec { width: 84px; text-align: right; }
+.ka-rule-meta .ka-item { flex: 1 1 200px; min-width: 0; }
+.ka-rule-meta .ka-url { flex: 1 1 260px; min-width: 0; }
+.ka-rule-meta .ka-keyword { flex: 0 1 190px; min-width: 0; }
+.ka-rule-meta .ka-method { width: 88px; flex: none; padding-right: 20px; }
+.ka-rule-meta .ka-suffix { font-size: 11.5px; color: var(--ink-3); }
 .ka-rule-params .ka-url { flex: 1 1 260px; min-width: 0; }
 .ka-rule-params .ka-item { flex: 1 1 200px; min-width: 0; }
 .ka-rule-params .ka-keyword { flex: 0 1 190px; min-width: 0; }
 .ka-rule-params .ka-sec { width: 84px; text-align: right; }
 .ka-rule-params .ka-method { width: 84px; flex: none; }
 .ka-rule-params .ka-suffix { font-size: 11.5px; color: var(--ink-3); }
+
+/* 执行时段：开始时间 → 结束时间（结束可留空） */
+.ka-rule-line .ka-window { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.ka-rule-line .ka-window .ka-at,
+.ka-rule-line .ka-window .ka-until { width: 94px; flex: none; }
+.ka-rule-line .ka-window .ka-until:optional:placeholder-shown { color: var(--ink-3); }
+.ka-rule-line .ka-prefix { font-size: 11.5px; color: var(--ink-3); }
+.ka-rule-line .ka-until-hint { font-size: 10.5px; color: var(--ink-3); flex: none; white-space: nowrap; }
+.ka-rule-empty-note { font-size: 11.5px; color: var(--ink-3); }
+
+/* 账号连通测试 */
+.ka-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.ka-check-status { font-size: 11.5px; color: var(--ink-3); }
+.ka-check { margin-top: 8px; border: 1px solid var(--line-soft); border-radius: var(--r-sm, 6px); padding: 8px 10px; font-size: 12px; background: var(--surface-2, #faf9f7); }
+.ka-check-step { display: flex; align-items: flex-start; gap: 8px; padding: 4px 0; }
+.ka-check-step + .ka-check-step { border-top: 1px dashed var(--line-soft); }
+.ka-check-mark { flex: none; width: 15px; text-align: center; font-weight: 600; }
+.ka-check-step.is-ok .ka-check-mark { color: var(--ok-ink, #1f7a4d); }
+.ka-check-step.is-bad .ka-check-mark { color: var(--err-ink, #b4382a); }
+.ka-check-step.is-skip .ka-check-mark { color: var(--ink-3); }
+.ka-check-body { min-width: 0; }
+.ka-check-body b { font-weight: 600; }
+.ka-check-body small { display: block; color: var(--ink-3); font-size: 11.5px; word-break: break-all; }
+.ka-check-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 2px; }
+.ka-check-head strong { font-size: 12px; }
+.ka-check-empty { color: var(--ink-3); }
+
+/* Telegram 通道：输入框 + 就地动作按钮 */
+.input-with-action { display: flex; align-items: center; gap: 6px; }
+.input-with-action input { flex: 1 1 auto; min-width: 0; }
+.input-with-action .btn { flex: none; white-space: nowrap; }
+.tg-inline-status { font-size: 11.5px; color: var(--ink-3); min-height: 0; }
+.tg-inline-status.is-ok { color: var(--ok-ink, #1f7a4d); }
+.tg-inline-status.is-bad { color: var(--err-ink, #b4382a); word-break: break-all; }
+.tg-chat-list { margin-top: 6px; border: 1px solid var(--line-soft); border-radius: var(--r-sm, 6px); overflow: hidden; }
+.tg-chat-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 9px;
+  border: 0;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--surface);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.tg-chat-item:last-child { border-bottom: 0; }
+.tg-chat-item:hover { background: var(--surface-2, #f5f4f1); }
+.tg-chat-item .mono { color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.tg-chat-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tg-chat-type { flex: none; color: var(--ink-3); font-size: 11px; }
+.tg-chat-empty { padding: 8px 9px; font-size: 11.5px; color: var(--ink-3); background: var(--surface-2, #f5f4f1); }
 
 /* rules overview table: single-line state, detail only in tooltip */
 .rules-table .ka-detail { display: none; }
@@ -1074,8 +1206,8 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
 .rules-hint b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
 .stats-top { margin-bottom: 4px; }
 
-/* keepalive rows: keep one line, truncate the state instead of wrapping */
-#keepaliveRules .ka-rule-line { flex-wrap: nowrap; overflow: hidden; }
+/* keepalive rows: wrap instead of squeezing, so the time window stays readable */
+#keepaliveRules .ka-rule-line { flex-wrap: wrap; row-gap: 6px; }
 #keepaliveRules .ka-rule-line .ka-rule-state { flex: 1 1 auto; min-width: 0; max-width: none; }
 #keepaliveRules .ka-rule-state .ka-detail,
 #keepaliveRules .ka-rule-state .ka-state-detail { display: none; }
@@ -1087,7 +1219,8 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
 .sheet-body section > h3, .sheet-body section > h4 { font-size: 12px; font-weight: 600; letter-spacing: .02em; color: var(--ink-2); }
 
 #keepaliveRules .ka-rule-line .ka-rule-state { flex: 1 1 auto; min-width: 96px; }
-#keepaliveRules .ka-rule-line { gap: 6px; }
+#keepaliveRules .ka-rule-line { gap: 6px; column-gap: 10px; }
+#keepaliveRules .ka-rule-line .ka-enable { padding-right: 2px; }
 #keepaliveRules .ka-rule-line .ka-actions { gap: 6px; }
 
 /* final column balance: give the strategy chips room, trim the address column */
@@ -1267,8 +1400,8 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
               <th>规则</th>
               <th style="width:80px">类型</th>
               <th style="width:60px">启用</th>
-              <th style="width:80px">周期</th>
-              <th style="width:70px">时间</th>
+              <th style="width:80px">间隔</th>
+              <th style="width:130px">执行时段</th>
               <th>参数</th>
               <th style="width:190px">上次执行</th>
               <th class="th-right" style="width:150px">操作</th>
@@ -1324,7 +1457,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
   </div>
 </div>
 <div class="sheet-layer" id="nodeModal" style="display:none" onclick="if(event.target===this)closeNodeModal()">
-  <div class="sheet">
+  <div class="sheet sheet-node">
     <div class="sheet-head">
       <div>
         <h2 id="modalTitle">添加 Emby 节点</h2>
@@ -1437,11 +1570,14 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
           <input type="password" id="f-keepalivePass" placeholder="上游 Emby 密码" autocomplete="new-password"/>
         </div>
         <div class="form-full keepalive-block">
-          <div class="form-hint">任一规则命中即视为当日已保号。登录、播放、签到三类动作按节点要求各自配置。</div>
+          <div class="form-hint">「每 N 天」是执行间隔：到达间隔后再进入下面的时段执行。结束时间留空表示从开始时间起一直有效；结束早于开始时按跨夜处理。</div>
           <div class="ka-list" id="keepaliveRules"><div class="ka-rule-empty">尚未添加规则</div></div>
-          <div style="margin-top:8px">
+          <div class="ka-toolbar">
             <button type="button" class="btn btn-sm" onclick="addKeepaliveRule()">添加规则</button>
+            <button type="button" class="btn btn-sm" id="kaCheckBtn" onclick="checkKeepaliveAccount()">测试账号连通</button>
+            <span class="ka-check-status" id="kaCheckStatus"></span>
           </div>
+          <div class="ka-check" id="kaCheckResult" style="display:none"></div>
         </div>
       </div>
     </div>
@@ -1923,12 +2059,25 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
 
       <div class="form-group form-full">
         <label for="tg-token">Bot Token <span class="form-hint">在 Telegram 中通过 @BotFather 获取</span></label>
-        <input type="text" id="tg-token" placeholder="1234567890:ABCdef..."/>
+        <div class="input-with-action">
+          <input type="text" id="tg-token" placeholder="1234567890:ABCdef..." autocomplete="off"/>
+          <button type="button" class="btn btn-sm" id="tgVerifyBtn" onclick="verifyTgToken()">验证 Token</button>
+        </div>
+        <div class="tg-inline-status" id="tgTokenStatus"></div>
       </div>
 
       <div class="form-group form-full">
-        <label for="tg-chat">Chat ID <span class="form-hint">群组/频道可用 ID 或 @用户名；个人用户可用 @userinfobot 查询</span></label>
-        <input type="text" id="tg-chat" placeholder="-1001234567890 或 @频道"/>
+        <label for="tg-chat">Chat ID <span class="form-hint">群组/频道可用 ID 或 @用户名；私聊要先给 bot 发一条消息</span></label>
+        <div class="input-with-action">
+          <input type="text" id="tg-chat" placeholder="-1001234567890 或 @频道"/>
+          <button type="button" class="btn btn-sm" id="tgChatsBtn" onclick="loadTgChats()">读取最近会话</button>
+        </div>
+        <div class="tg-chat-list" id="tgChatList" style="display:none"></div>
+      </div>
+
+      <div class="form-group form-full">
+        <label for="tg-apiBase">API 域名 <span class="form-hint">可选。服务器访问不了 api.telegram.org 时填自建 Bot API 或中转地址</span></label>
+        <input type="text" id="tg-apiBase" placeholder="留空使用 https://api.telegram.org"/>
       </div>
 
       <div class="form-group form-full">
@@ -2823,6 +2972,7 @@ function fillNodeForm(n) {
     enabled: r.enabled !== false,
     everyDays: Number(r.everyDays || 1) || 1,
     at: r.at || '08:30',
+    until: r.until || '',
     playSeconds: Number(r.playSeconds || 0) || 0,
     itemId: r.itemId || '',
     url: r.url || '',
@@ -3856,6 +4006,11 @@ async function openTgModal() {
   document.getElementById('tg-enabled').checked = !!c.enabled;
   document.getElementById('tg-token').value = c.token || '';
   document.getElementById('tg-chat').value = c.chat || '';
+  document.getElementById('tg-apiBase').value = c.apiBase || '';
+  const statusEl = document.getElementById('tgTokenStatus');
+  if (statusEl) { statusEl.textContent = ''; statusEl.classList.remove('is-ok', 'is-bad'); }
+  const chatBox = document.getElementById('tgChatList');
+  if (chatBox) { chatBox.style.display = 'none'; chatBox.innerHTML = ''; }
   document.getElementById('tg-serverRemark').value = c.serverRemark || '';
   document.getElementById('tg-reportEnabled').checked = c.reportEnabled === true;
   document.getElementById('tg-reportTime').value = c.reportTime || '08:00';
@@ -3884,6 +4039,7 @@ function readTgForm() {
     enabled: document.getElementById('tg-enabled').checked,
     token: document.getElementById('tg-token').value.trim(),
     chat: document.getElementById('tg-chat').value.trim(),
+    apiBase: document.getElementById('tg-apiBase').value.trim(),
     serverRemark: document.getElementById('tg-serverRemark').value.trim(),
     reportEnabled: document.getElementById('tg-reportEnabled').checked,
     reportTime: document.getElementById('tg-reportTime').value,
@@ -3901,7 +4057,73 @@ async function testTg() {
   toast('发送测试消息…', 'info');
   const r = await api('tg.test', { config: readTgForm() });
   if (r._stale) return;
+  const errEl = document.getElementById('tgTokenStatus');
+  if (errEl) { errEl.textContent = r.ok ? '' : (r.error || ''); errEl.classList.toggle('is-bad', !r.ok); }
   toast(r.ok ? '测试消息发送成功' : '发送失败: ' + (r.error || '未知错误'), r.ok ? 'ok' : 'err');
+}
+
+// verifyTgToken checks the token alone via getMe: a send failure then points at
+// the chat instead of leaving both halves suspect.
+async function verifyTgToken() {
+  const btn = document.getElementById('tgVerifyBtn');
+  const statusEl = document.getElementById('tgTokenStatus');
+  const form = readTgForm();
+  if (!form.token) { toast('先填 Bot Token', 'warn'); return; }
+  if (btn) { btn.disabled = true; btn.textContent = '验证中…'; }
+  if (statusEl) { statusEl.textContent = '正在验证…'; statusEl.classList.remove('is-bad', 'is-ok'); }
+  try {
+    const r = await api('tg.getMe', { config: form });
+    const bot = (r && r.bot) || null;
+    if (statusEl) {
+      statusEl.textContent = r && r.ok && bot
+        ? 'Token 有效：@' + (bot.username || '(无用户名)') + (bot.name ? ' · ' + bot.name : '')
+        : ((r && r.error) || '验证失败');
+      statusEl.classList.toggle('is-ok', !!(r && r.ok));
+      statusEl.classList.toggle('is-bad', !(r && r.ok));
+    }
+    if (r && r.ok) toast('Token 有效', 'ok'); else toast('Token 无效：' + ((r && r.error) || '未知错误'), 'err');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '验证 Token'; }
+  }
+}
+
+// loadTgChats lists the chats that recently talked to the bot, so the numeric id
+// can be picked instead of guessed.
+async function loadTgChats() {
+  const btn = document.getElementById('tgChatsBtn');
+  const box = document.getElementById('tgChatList');
+  const form = readTgForm();
+  if (!form.token) { toast('先填 Bot Token', 'warn'); return; }
+  if (btn) { btn.disabled = true; btn.textContent = '读取中…'; }
+  try {
+    const r = await api('tg.chats', { config: form });
+    if (!box) return;
+    box.style.display = '';
+    if (!r || !r.ok) {
+      box.innerHTML = '<div class="tg-chat-empty">' + esc((r && r.error) || '读取失败') + '</div>';
+      return;
+    }
+    const chats = Array.isArray(r.chats) ? r.chats : [];
+    if (!chats.length) {
+      box.innerHTML = '<div class="tg-chat-empty">还没有会话：先在 Telegram 里给这个 bot 发一条 /start，再点一次「读取最近会话」</div>';
+      return;
+    }
+    box.innerHTML = chats.map(c => `<button type="button" class="tg-chat-item" onclick="pickTgChat('${attr(c.id)}')">
+        <span class="mono">${esc(c.id)}</span>
+        <span class="tg-chat-title">${esc(c.title || '')}</span>
+        <span class="tg-chat-type">${esc(c.type || '')}</span>
+      </button>`).join('');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '读取最近会话'; }
+  }
+}
+
+function pickTgChat(id) {
+  const el = document.getElementById('tg-chat');
+  if (el) el.value = id;
+  const box = document.getElementById('tgChatList');
+  if (box) box.style.display = 'none';
+  toast('已填入 Chat ID：' + id, 'ok');
 }
 
 async function loadStats() {
@@ -4929,6 +5151,7 @@ function emptyKeepaliveRule() {
     enabled: true,
     everyDays: 1,
     at: '08:30',
+    until: '',
     playSeconds: 120,
     itemId: '',
     url: '',
@@ -4987,6 +5210,15 @@ function keepaliveCell(n) {
   return `<span class="ka-state ${meta.cls}" title="${attr(tip)}">${parts.join(' · ')} · ${formatRelativeTime(latest.lastRunTs)} ${meta.label}</span>`;
 }
 
+// keepaliveWindowLabel renders the执行时段: a bare start time means "from then on",
+// and an end earlier than the start is a cross-midnight window.
+function keepaliveWindowLabel(rule) {
+  const at = String(rule.at || '08:30');
+  const until = String(rule.until || '');
+  if (!until) return at + ' 起';
+  return at + '–' + until + (until <= at ? ' 跨夜' : '');
+}
+
 function keepaliveRuleSummary(rule) {
   const kind = normalizeKeepaliveKind(rule.kind);
   if (kind === 'play') {
@@ -5024,19 +5256,30 @@ function keepaliveRuleRow(rule, idx) {
   }
   const canRun = !!(editingNode && editingNode.name && rule.id);
   const hasParams = kind === 'play' || kind === 'checkin';
+  const until = String(rule.until || '');
+  const everyTip = '执行间隔：每隔 N 天跑一次';
+  const atTip = '时段开始时间';
+  const untilTip = '时段结束时间，留空表示从开始时间起一直有效';
   return `<div class="ka-rule" data-idx="${idx}">
     <div class="ka-rule-line">
       <select id="ka-kind-${idx}" class="ka-kind" onchange="updateKeepaliveRule(${idx},'kind',this.value)" title="规则类型">${kindOptions}</select>
       <label class="ka-enable"><input id="ka-enable-${idx}" type="checkbox"${rule.enabled !== false ? ' checked' : ''} onchange="updateKeepaliveRule(${idx},'enabled',this.checked)"/>启用</label>
-      <span class="ka-every-wrap"><input id="ka-every-${idx}" class="ka-every" type="number" min="1" max="365" value="${Number(rule.everyDays || 1)}" title="每 N 天执行" onchange="updateKeepaliveRule(${idx},'everyDays',this.value)"/><span class="ka-suffix">天</span></span>
-      <input id="ka-at-${idx}" class="ka-at" type="time" value="${attr(rule.at || '08:30')}" title="执行时间" onchange="updateKeepaliveRule(${idx},'at',this.value)"/>
-      <span class="ka-rule-state" title="${attr(rule.id + (kaRuleRowState(idx) ? ' · ' + kaRuleRowState(idx) : ''))}">${kaRuleRowState(idx)}</span>
+      <span class="ka-every-wrap" title="${everyTip}"><span class="ka-prefix">每</span><input id="ka-every-${idx}" class="ka-every" type="number" min="1" max="365" value="${Number(rule.everyDays || 1)}" onchange="updateKeepaliveRule(${idx},'everyDays',this.value)"/><span class="ka-suffix">天</span></span>
+      <span class="ka-window">
+        <input id="ka-at-${idx}" class="ka-at" type="time" value="${attr(rule.at || '08:30')}" title="${atTip}" onchange="updateKeepaliveRule(${idx},'at',this.value)"/>
+        <span class="ka-suffix">至</span>
+        <input id="ka-until-${idx}" class="ka-until" type="time" value="${attr(until)}" title="${untilTip}" onchange="updateKeepaliveRule(${idx},'until',this.value)"/>
+      </span>
+      ${until ? '' : '<span class="ka-until-hint" title="留空表示从开始时间起一直有效">全天</span>'}
       <div class="ka-actions">
-        <button type="button" class="btn btn-sm"${canRun ? '' : ' disabled title="保存节点后即可执行"'} data-idx="${idx}" onclick="runKeepaliveRuleByIndex(this)">立即执行</button>
+        <button type="button" class="btn btn-sm"${canRun ? '' : ' disabled title="保存节点后即可执行"'} title="${canRun ? '忽略间隔与时段，立刻按这条规则跑一次' : '保存节点后即可执行'}" data-idx="${idx}" onclick="runKeepaliveRuleByIndex(this)">立即执行</button>
         <button type="button" class="btn btn-sm btn-danger" onclick="removeKeepaliveRule(${idx})">删除</button>
       </div>
     </div>
-    ${hasParams ? `<div class="ka-rule-params">${extra}</div>` : ''}
+    <div class="ka-rule-meta">
+      <span class="ka-rule-state" title="${attr(rule.id + (kaRuleRowState(idx) ? ' · ' + kaRuleRowState(idx) : ''))}">${kaRuleRowState(idx)}</span>
+      ${hasParams ? extra : ''}
+    </div>
   </div>`;
 }
 
@@ -5066,6 +5309,8 @@ function syncKeepaliveRulesFromDom() {
     if (everyEl) rule.everyDays = Math.max(1, parseInt(everyEl.value || '1') || 1);
     const atEl = keepaliveRuleEl(idx, 'at');
     if (atEl) rule.at = atEl.value || rule.at;
+    const untilEl = keepaliveRuleEl(idx, 'until');
+    if (untilEl) rule.until = untilEl.value || '';
     const secEl = keepaliveRuleEl(idx, 'sec');
     if (secEl) rule.playSeconds = Math.max(0, parseInt(secEl.value || '0') || 0);
     const itemEl = keepaliveRuleEl(idx, 'item');
@@ -5112,6 +5357,7 @@ function collectKeepaliveRules() {
     enabled: rule.enabled !== false,
     everyDays: Math.max(1, parseInt(rule.everyDays || '1') || 1),
     at: rule.at || '08:30',
+    until: (rule.until || '').trim(),
     playSeconds: Math.max(0, parseInt(rule.playSeconds || '0') || 0),
     itemId: (rule.itemId || '').trim(),
     url: (rule.url || '').trim(),
@@ -5200,6 +5446,62 @@ function runKeepaliveFromButton(btn) {
   runKeepaliveRule(btn.dataset.node, btn.dataset.rule, btn);
 }
 
+/* ── 保号规则：账号连通测试 ───────────────────────────────── */
+function kaCheckStepHtml(step) {
+  const cls = step.ok ? 'is-ok' : (step.info ? 'is-skip' : 'is-bad');
+  const mark = step.ok ? '✓' : (step.info ? '!' : '✕');
+  const meta = [step.status || '', step.ms ? step.ms + ' ms' : ''].filter(Boolean).join(' · ');
+  const lines = [];
+  if (step.detail) lines.push(esc(step.detail));
+  if (meta) lines.push(esc(meta));
+  return `<div class="ka-check-step ${cls}">
+      <span class="ka-check-mark">${mark}</span>
+      <span class="ka-check-body"><b>${esc(step.name || '')}</b>${lines.map(l => '<small>' + l + '</small>').join('')}</span>
+    </div>`;
+}
+
+function renderKaCheckResult(res) {
+  const box = document.getElementById('kaCheckResult');
+  if (!box) return;
+  const report = (res && res.report) || null;
+  box.style.display = '';
+  if (!report) {
+    box.innerHTML = '<div class="ka-check-empty">' + esc((res && res.error) || '测试失败') + '</div>';
+    return;
+  }
+  const steps = Array.isArray(report.steps) ? report.steps : [];
+  const head = report.ok ? '<strong>连通正常</strong>' : '<strong>' + esc(report.error || '测试未通过') + '</strong>';
+  const target = report.target ? '<span class="mono">' + esc(report.target) + '</span>' : '';
+  box.innerHTML = '<div class="ka-check-head">' + head + target + '</div>' + steps.map(kaCheckStepHtml).join('');
+}
+
+async function checkKeepaliveAccount() {
+  const btn = document.getElementById('kaCheckBtn');
+  const statusEl = document.getElementById('kaCheckStatus');
+  const g = (f) => { const el = document.getElementById('f-' + f); return el ? el.value : ''; };
+  const body = {
+    node: g('name').trim(),
+    target: g('target').trim(),
+    user: g('keepaliveUser').trim(),
+    pass: g('keepalivePass'),
+  };
+  if (!body.target) { toast('请先填写上游地址', 'warn'); return; }
+  if (!body.user) { toast('请先填写保号账号', 'warn'); return; }
+  if (btn) { btn.disabled = true; btn.textContent = '测试中…'; }
+  if (statusEl) statusEl.textContent = '正在连接上游…';
+  try {
+    const r = await api('keepalive.check', body);
+    renderKaCheckResult(r);
+    if (statusEl) statusEl.textContent = r && r.ok ? '账号可用 · ' + new Date().toLocaleTimeString('zh-CN') : '';
+    toast(r && r.ok ? '账号连通正常' : '账号连通失败：' + ((r && r.error) || '未知错误'), r && r.ok ? 'ok' : 'err');
+  } catch (e) {
+    renderKaCheckResult({ error: (e && e.message) || '请求失败' });
+    if (statusEl) statusEl.textContent = '';
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '测试账号连通'; }
+  }
+}
+
 /* ── 保号规则总览页 ───────────────────────────────────────── */
 function renderRulesPage() {
   const body = document.getElementById('rulesBody');
@@ -5214,13 +5516,13 @@ function renderRulesPage() {
         <td class="mono">${esc(rule.id || '')}</td>
         <td>${KEEPALIVE_KIND_META[kind].label}</td>
         <td>${rule.enabled !== false ? '启用' : '<span class="badge dp-off">停用</span>'}</td>
-        <td class="cell-right">${Number(rule.everyDays || 1)} 天</td>
-        <td class="mono">${esc(rule.at || '—')}</td>
+        <td class="cell-right">每 ${Number(rule.everyDays || 1)} 天</td>
+        <td class="mono">${esc(keepaliveWindowLabel(rule))}</td>
         <td class="ka-param" title="${attr(keepaliveRuleSummary(rule))}">${esc(keepaliveRuleSummary(rule))}</td>
         <td>${keepaliveStateHtml(n.name, rule.id)}</td>
         <td class="cell-right">
           <div class="row-actions">
-            <button class="btn btn-sm" data-node="${attr(n.name)}" data-rule="${attr(rule.id || '')}" onclick="runKeepaliveFromButton(this)">立即执行</button>
+            <button class="btn btn-sm" data-node="${attr(n.name)}" data-rule="${attr(rule.id || '')}" title="忽略间隔与时段，立刻按这条规则跑一次" onclick="runKeepaliveFromButton(this)">立即执行</button>
             <button class="btn btn-sm row-action" onclick="openEditModal('${n.name}')">编辑</button>
           </div>
         </td>

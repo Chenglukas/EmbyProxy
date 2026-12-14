@@ -17,6 +17,8 @@ import (
 	"embyproxy/internal/localtime"
 	"embyproxy/internal/logging"
 	"embyproxy/internal/storage"
+
+	"github.com/tidwall/gjson"
 )
 
 type Service struct {
@@ -27,6 +29,19 @@ type Service struct {
 
 func New(store *storage.Store, log *logging.Logger) *Service {
 	return &Service{store: store, log: log, http: &http.Client{Timeout: 12 * time.Second}}
+}
+
+// defaultAPIBase is the official Bot API endpoint.
+const defaultAPIBase = "https://api.telegram.org"
+
+// apiBase resolves the Bot API root for a config: the configured override first
+// (a self-hosted Bot API server or a relay), then the official endpoint.
+func apiBase(cfg storage.TGConfig) string {
+	base := strings.TrimSpace(cfg.APIBase)
+	if base == "" {
+		return defaultAPIBase
+	}
+	return strings.TrimRight(base, "/")
 }
 
 // Send posts text to the configured chat. Returned errors are user-facing and never contain the bot token.
@@ -45,11 +60,11 @@ func (s *Service) Send(ctx context.Context, cfg storage.TGConfig, text string) e
 		"text":                     text,
 		"disable_web_page_preview": true,
 	})
-	endpoint := "https://api.telegram.org/bot" + token + "/sendMessage"
+	endpoint := apiBase(cfg) + "/bot" + token + "/sendMessage"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		// The request URL embeds the token, so the parse error is not surfaced.
-		return errors.New("Bot Token 格式无效")
+		return errors.New("Bot Token 或 API 域名格式无效")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	res, err := s.http.Do(req)
@@ -59,7 +74,7 @@ func (s *Service) Send(ctx context.Context, cfg storage.TGConfig, text string) e
 		if errors.As(err, &urlErr) {
 			err = urlErr.Err
 		}
-		return fmt.Errorf("连接 Telegram 失败：%v", err)
+		return fmt.Errorf("连接 Telegram 失败：%v（检查服务器能否访问 %s，或在「API 域名」里填入可用的中转地址）", err, apiBase(cfg))
 	}
 	defer res.Body.Close()
 	if res.StatusCode >= 200 && res.StatusCode < 300 {
@@ -69,10 +84,147 @@ func (s *Service) Send(ctx context.Context, cfg storage.TGConfig, text string) e
 		Description string `json:"description"`
 	}
 	_ = json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&payload)
-	if description := strings.TrimSpace(payload.Description); description != "" {
-		return fmt.Errorf("Telegram 返回 %d：%s", res.StatusCode, description)
+	description := strings.TrimSpace(payload.Description)
+	if description == "" {
+		return fmt.Errorf("Telegram 返回 %d", res.StatusCode)
 	}
-	return fmt.Errorf("Telegram 返回 %d", res.StatusCode)
+	return fmt.Errorf("Telegram 返回 %d：%s%s", res.StatusCode, description, chatHint(res.StatusCode, description))
+}
+
+// chatHint appends the actionable half of a Telegram error, because
+// "Bad Request: chat not found" tells nobody what to do next.
+func chatHint(code int, description string) string {
+	lower := strings.ToLower(description)
+	switch {
+	case strings.Contains(lower, "chat not found"):
+		return "（Chat ID 不存在：私聊要先给 bot 发一条消息，群组要把 bot 拉进去并给发消息权限）"
+	case strings.Contains(lower, "bot was blocked"), strings.Contains(lower, "user is deactivated"):
+		return "（对方把 bot 拉黑或停用了账号）"
+	case strings.Contains(lower, "bot is not a member"):
+		return "（bot 还不是该群/频道成员，先把它加进去）"
+	case code == http.StatusUnauthorized, strings.Contains(lower, "unauthorized"):
+		return "（Bot Token 不对，去 @BotFather 重新复制完整 token）"
+	case strings.Contains(lower, "not enough rights"):
+		return "（bot 在群里没有发消息权限）"
+	}
+	return ""
+}
+
+// BotInfo is the trimmed getMe result shown in the panel.
+type BotInfo struct {
+	ID       int64  `json:"id"`
+	Username string `json:"username"`
+	Name     string `json:"name"`
+}
+
+// GetMe validates a token without sending anything, so the panel can prove the
+// token itself is good before blaming the chat.
+func (s *Service) GetMe(ctx context.Context, cfg storage.TGConfig) (BotInfo, error) {
+	code, payload, err := s.callAPI(ctx, cfg, "getMe", nil)
+	if err != nil {
+		return BotInfo{}, err
+	}
+	if code < 200 || code > 299 {
+		return BotInfo{}, apiError(code, payload)
+	}
+	result := gjson.GetBytes(payload, "result")
+	return BotInfo{
+		ID:       result.Get("id").Int(),
+		Username: result.Get("username").String(),
+		Name:     result.Get("first_name").String(),
+	}, nil
+}
+
+// ChatCandidate is one chat that has recently talked to the bot.
+type ChatCandidate struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	Type  string `json:"type"`
+}
+
+// RecentChats reads getUpdates and lists the chats that spoke to the bot, which
+// is the reliable way to learn a numeric chat id: the user sends "/start" to the
+// bot, then picks the id here instead of guessing it.
+func (s *Service) RecentChats(ctx context.Context, cfg storage.TGConfig) ([]ChatCandidate, error) {
+	code, payload, err := s.callAPI(ctx, cfg, "getUpdates", map[string]any{"limit": 100, "timeout": 0})
+	if err != nil {
+		return nil, err
+	}
+	if code < 200 || code > 299 {
+		return nil, apiError(code, payload)
+	}
+	seen := map[string]bool{}
+	out := make([]ChatCandidate, 0, 4)
+	for _, update := range gjson.GetBytes(payload, "result").Array() {
+		for _, key := range []string{"message", "edited_message", "channel_post", "my_chat_member"} {
+			chat := update.Get(key + ".chat")
+			if !chat.Exists() {
+				continue
+			}
+			id := chat.Get("id").String()
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			title := chat.Get("title").String()
+			if title == "" {
+				title = strings.TrimSpace(chat.Get("first_name").String() + " " + chat.Get("last_name").String())
+			}
+			if title == "" {
+				title = chat.Get("username").String()
+			}
+			if title == "" {
+				title = "(未命名会话)"
+			}
+			out = append(out, ChatCandidate{ID: id, Title: title, Type: chat.Get("type").String()})
+		}
+	}
+	return out, nil
+}
+
+// callAPI issues one Bot API call and returns status plus body.
+func (s *Service) callAPI(ctx context.Context, cfg storage.TGConfig, method string, query map[string]any) (int, []byte, error) {
+	token := strings.TrimSpace(cfg.Token)
+	if token == "" {
+		return 0, nil, errors.New("请先填写 Bot Token")
+	}
+	endpoint := apiBase(cfg) + "/bot" + token + "/" + method
+	var body io.Reader
+	if query != nil {
+		encoded, err := json.Marshal(query)
+		if err != nil {
+			return 0, nil, err
+		}
+		body = bytes.NewReader(encoded)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
+	if err != nil {
+		return 0, nil, errors.New("Bot Token 或 API 域名格式无效")
+	}
+	if query != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	res, err := s.http.Do(req)
+	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
+		return 0, nil, fmt.Errorf("连接 Telegram 失败：%v（检查服务器能否访问 %s）", err, apiBase(cfg))
+	}
+	defer res.Body.Close()
+	payload, _ := io.ReadAll(io.LimitReader(res.Body, 256<<10))
+	return res.StatusCode, payload, nil
+}
+
+// apiError turns a Bot API failure body into a readable error.
+func apiError(code int, payload []byte) error {
+	result := gjson.GetBytes(payload, "description")
+	description := strings.TrimSpace(result.String())
+	if description == "" {
+		return fmt.Errorf("Telegram 返回 %d", code)
+	}
+	return fmt.Errorf("Telegram 返回 %d：%s%s", code, description, chatHint(code, description))
 }
 
 func withServerRemark(remark, text string) string {

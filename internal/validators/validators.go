@@ -212,8 +212,12 @@ func normalizeKeepaliveAt(value any) (string, string) {
 	if len(m) == 0 {
 		return "", "keepaliveAt 格式不合法，示例：03:00"
 	}
-	hh := clamp(intString(m[1]), 0, 23)
-	mm := clamp(intString(m[2]), 0, 59)
+	// Clamping silently turned "99:99" into 23:59, so a typo in the time window
+	// quietly became "run until the end of the day" instead of an error.
+	hh, mm := intString(m[1]), intString(m[2])
+	if hh < 0 || hh > 23 || mm < 0 || mm > 59 {
+		return "", "keepaliveAt 取值超出范围（小时 0~23、分钟 0~59）"
+	}
 	return fmt.Sprintf("%02d:%02d", hh, mm), ""
 }
 
@@ -328,6 +332,7 @@ func validateKeepaliveRules(value any) ([]storage.KeepaliveRule, string) {
 			Enabled:       ToBool(raw["enabled"]),
 			EveryDays:     intValue(raw["everyDays"]),
 			At:            strings.TrimSpace(asString(raw["at"])),
+			Until:         strings.TrimSpace(asString(raw["until"])),
 			PlaySeconds:   intValue(raw["playSeconds"]),
 			ItemID:        truncate(strings.TrimSpace(asString(raw["itemId"])), 64),
 			URL:           truncate(strings.TrimSpace(asString(raw["url"])), 512),
@@ -349,6 +354,18 @@ func validateKeepaliveRules(value any) ([]storage.KeepaliveRule, string) {
 			return nil, fmt.Sprintf("第 %d 条保号规则的时间不合法", i+1)
 		}
 		rule.At = at
+		if rule.Until != "" {
+			until, untilErr := normalizeKeepaliveAt(rule.Until)
+			if untilErr != "" {
+				return nil, fmt.Sprintf("第 %d 条保号规则的时间段结束时间不合法", i+1)
+			}
+			rule.Until = until
+			// A window that ends where it starts is the same as "no window end",
+			// and storing it would make the rule look like a 24h cross-midnight run.
+			if rule.Until == rule.At {
+				rule.Until = ""
+			}
+		}
 		if rule.EveryDays < 0 || rule.EveryDays > 365 {
 			return nil, fmt.Sprintf("第 %d 条保号规则的间隔天数不合法（0~365）", i+1)
 		}
@@ -372,8 +389,8 @@ func validateKeepaliveRules(value any) ([]storage.KeepaliveRule, string) {
 			if rule.Method == "" {
 				rule.Method = "GET"
 			}
-			if rule.Method != "GET" && rule.Method != "POST" {
-				return nil, fmt.Sprintf("第 %d 条签到规则的请求方法只能是 GET 或 POST", i+1)
+			if rule.Method != "GET" && rule.Method != "POST" && rule.Method != "PUT" && rule.Method != "HEAD" {
+				return nil, fmt.Sprintf("第 %d 条签到规则的请求方法只能是 GET / POST / PUT / HEAD", i+1)
 			}
 		default:
 			return nil, fmt.Sprintf("第 %d 条保号规则的类型只能是 login / play / checkin", i+1)

@@ -64,28 +64,61 @@ func (r *Runner) doLogin(ctx context.Context, node storage.Node) (string, string
 	if strings.TrimSpace(node.KeepaliveUser) == "" || node.KeepalivePass == "" {
 		return StatusFailed, "", "节点未配置保号账号或密码"
 	}
-	if _, errText := r.authenticate(ctx, node); errText != "" {
+	sess, errText := r.authenticate(ctx, node)
+	if errText != "" {
 		return StatusFailed, "", errText
 	}
-	return StatusOK, "登录成功", ""
+	detail := "登录成功"
+	if sess.UserID != "" {
+		detail = "登录成功（用户 " + sess.UserID + "）"
+	}
+	return StatusOK, detail, ""
 }
 
-// authenticate performs POST /Users/AuthenticateByName and returns the token.
-func (r *Runner) authenticate(ctx context.Context, node storage.Node) (string, string) {
+// embySession is what a successful login yields. UserID matters because the item
+// listing endpoints are user scoped on most servers: /Items without a user is
+// rejected with 400 on a stock Emby, which used to make every play rule fail.
+type embySession struct {
+	Token  string
+	UserID string
+}
+
+// authenticate performs POST /Users/AuthenticateByName and returns the session.
+func (r *Runner) authenticate(ctx context.Context, node storage.Node) (embySession, string) {
 	target := nodeTarget(node)
 	body := map[string]string{"Username": node.KeepaliveUser, "Pw": node.KeepalivePass}
 	code, payload, err := r.doJSON(ctx, http.MethodPost, target+"/Users/AuthenticateByName", embyAuthHeader(node), "", body)
 	if err != nil {
-		return "", "登录请求失败: " + err.Error()
+		return embySession{}, "登录请求失败: " + err.Error()
 	}
 	if code < 200 || code > 299 {
-		return "", fmt.Sprintf("登录返回 HTTP %d: %s", code, excerpt(payload))
+		return embySession{}, fmt.Sprintf("登录返回 HTTP %d: %s", code, loginHint(code, payload))
 	}
 	token := strings.TrimSpace(gjson.GetBytes(payload, "AccessToken").String())
 	if token == "" {
-		return "", "登录响应缺少 AccessToken: " + excerpt(payload)
+		return embySession{}, "登录响应缺少 AccessToken: " + excerpt(payload)
 	}
-	return token, ""
+	return embySession{
+		Token:  token,
+		UserID: strings.TrimSpace(gjson.GetBytes(payload, "User.Id").String()),
+	}, ""
+}
+
+// loginHint turns the two login failures people actually hit into a sentence
+// they can act on instead of a bare status code.
+func loginHint(code int, payload []byte) string {
+	body := strings.TrimSpace(string(payload))
+	lower := strings.ToLower(body)
+	switch {
+	case code == http.StatusUnauthorized || code == http.StatusForbidden,
+		strings.Contains(lower, "invalid username or password"):
+		return excerpt(payload) + "（账号或密码不正确）"
+	case code == http.StatusNotFound:
+		return excerpt(payload) + "（上游地址可能不是 Emby 根路径，请检查是否有 /emby 之类的子路径）"
+	case code >= 500:
+		return excerpt(payload) + "（上游服务器内部错误，稍后重试或联系服主）"
+	}
+	return excerpt(payload)
 }
 
 // doPlay runs a full playback session: identify an item, report Playing, post
@@ -95,15 +128,16 @@ func (r *Runner) doPlay(ctx context.Context, node storage.Node, rule storage.Kee
 	if target == "" {
 		return StatusSkipped, "节点未配置 target，已跳过", ""
 	}
-	token, errText := r.authenticate(ctx, node)
+	sess, errText := r.authenticate(ctx, node)
 	if errText != "" {
 		return StatusFailed, "", errText
 	}
+	token := sess.Token
 
 	itemID := strings.TrimSpace(rule.ItemID)
 	var runTimeTicks int64
 	if itemID == "" {
-		id, ticks, e := r.pickItem(ctx, target, token)
+		id, ticks, e := r.pickItem(ctx, target, sess)
 		if e != "" {
 			return StatusFailed, "", e
 		}
@@ -163,23 +197,54 @@ func (r *Runner) doPlay(ctx context.Context, node storage.Node, rule storage.Kee
 }
 
 // pickItem returns the first playable item and its runtime in Emby ticks.
-func (r *Runner) pickItem(ctx context.Context, target, token string) (string, int64, string) {
+//
+// Two shapes are attempted because a keepalive only needs *a* session: the
+// usual movie/episode library, then any audio/video item for accounts whose
+// library is not a film library.
+func (r *Runner) pickItem(ctx context.Context, target string, sess embySession) (string, int64, string) {
+	var lastErr string
+	for _, includeTypes := range []string{"Movie,Episode", "Video,MusicVideo,Audio"} {
+		id, ticks, errText := r.findItem(ctx, target, sess, includeTypes)
+		if errText == "" {
+			return id, ticks, ""
+		}
+		lastErr = errText
+	}
+	return "", 0, lastErr
+}
+
+// findItem lists candidate items of one type set and returns the first id.
+func (r *Runner) findItem(ctx context.Context, target string, sess embySession, includeTypes string) (string, int64, string) {
 	query := url.Values{}
 	query.Set("Recursive", "true")
-	query.Set("IncludeItemTypes", "Movie,Episode")
+	query.Set("IncludeItemTypes", includeTypes)
 	query.Set("Limit", "5")
 	query.Set("Fields", "RunTimeTicks")
-	query.Set("api_key", token)
-	code, payload, err := r.doJSON(ctx, http.MethodGet, target+"/Items?"+query.Encode(), "", token, nil)
+	query.Set("SortBy", "Random")
+	query.Set("api_key", sess.Token)
+	endpoint := target + "/Items"
+	if sess.UserID != "" {
+		// The user scoped form is what a stock Emby accepts; the bare /Items form
+		// is kept for servers that only expose the global listing.
+		endpoint = target + "/Users/" + url.PathEscape(sess.UserID) + "/Items"
+	}
+	code, payload, err := r.doJSON(ctx, http.MethodGet, endpoint+"?"+query.Encode(), "", sess.Token, nil)
 	if err != nil {
 		return "", 0, "获取媒体列表失败: " + err.Error()
+	}
+	if (code < 200 || code > 299) && sess.UserID != "" {
+		query.Set("UserId", sess.UserID)
+		code, payload, err = r.doJSON(ctx, http.MethodGet, target+"/Items?"+query.Encode(), "", sess.Token, nil)
+		if err != nil {
+			return "", 0, "获取媒体列表失败: " + err.Error()
+		}
 	}
 	if code < 200 || code > 299 {
 		return "", 0, fmt.Sprintf("获取媒体列表返回 HTTP %d: %s", code, excerpt(payload))
 	}
 	id := strings.TrimSpace(gjson.GetBytes(payload, "Items.0.Id").String())
 	if id == "" {
-		return "", 0, "媒体库没有可播放的 Movie/Episode: " + excerpt(payload)
+		return "", 0, "媒体库没有可播放的 " + includeTypes + ": " + excerpt(payload)
 	}
 	return id, gjson.GetBytes(payload, "Items.0.RunTimeTicks").Int(), ""
 }
@@ -221,7 +286,9 @@ func (r *Runner) doCheckin(ctx context.Context, rule storage.KeepaliveRule) (str
 	if method == "" {
 		method = http.MethodGet
 	}
-	if method != http.MethodGet && method != http.MethodPost {
+	switch method {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodHead:
+	default:
 		return StatusFailed, "", "不支持的签到方法: " + method
 	}
 	code, payload, err := r.doJSON(ctx, method, target, "", "", nil)

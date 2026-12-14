@@ -28,6 +28,10 @@ const (
 
 	// tickInterval is how often the scheduler looks for due rules.
 	tickInterval = 30 * time.Second
+	// failureRetryInterval / skipRetryInterval bound how long a broken rule stays
+	// dormant: the configured EveryDays only applies after a successful run.
+	failureRetryInterval = 5 * time.Minute
+	skipRetryInterval    = time.Hour
 
 	// requestTimeout bounds a single upstream HTTP request.
 	requestTimeout = 20 * time.Second
@@ -218,8 +222,11 @@ func StateKey(node, ruleID string) string {
 
 // ShouldRun reports whether a rule is due at now.
 //
-// A rule is due when the local clock has passed rule.At on the current day and
-// the last run is at least EveryDays days old. EveryDays <= 0 means daily.
+// Two independent conditions must hold: the rule's interval has elapsed since
+// the last run (EveryDays), and now falls inside the rule's execution window.
+// The window is [At, Until] in local time; an empty Until means "any time after
+// At today", and Until earlier than At means the window crosses midnight, so a
+// nightly 23:00-03:00 keepalive is a single rule instead of two.
 func ShouldRun(now time.Time, rule storage.KeepaliveRule, st storage.KeepaliveRuleState) bool {
 	every := rule.EveryDays
 	if every <= 0 {
@@ -227,13 +234,42 @@ func ShouldRun(now time.Time, rule storage.KeepaliveRule, st storage.KeepaliveRu
 	}
 	if st.LastRunTS > 0 {
 		elapsed := now.Sub(time.UnixMilli(st.LastRunTS))
-		if elapsed < time.Duration(every)*24*time.Hour {
+		wait := time.Duration(every) * 24 * time.Hour
+		// A failed or skipped run must not consume the whole interval: with a
+		// 30-day rule one transient timeout used to silence the rule for a month,
+		// which looked like "the keepalive never works". Retry soon instead, and
+		// only inside the configured window.
+		switch st.LastStatus {
+		case StatusFailed:
+			wait = failureRetryInterval
+		case StatusSkipped:
+			wait = skipRetryInterval
+		}
+		if elapsed < wait {
 			return false
 		}
 	}
-	hour, minute := parseAt(rule.At)
-	due := time.Date(now.Year(), now.Month(), now.Day(), hour, minute, 0, 0, now.Location())
-	return !now.Before(due)
+	return inWindow(now, rule.At, rule.Until)
+}
+
+// inWindow reports whether now sits inside the daily execution window.
+func inWindow(now time.Time, at, until string) bool {
+	startHour, startMinute := parseAt(at)
+	start := time.Date(now.Year(), now.Month(), now.Day(), startHour, startMinute, 0, 0, now.Location())
+	if strings.TrimSpace(until) == "" {
+		return !now.Before(start)
+	}
+	endHour, endMinute := parseAt(until)
+	end := time.Date(now.Year(), now.Month(), now.Day(), endHour, endMinute, 0, 0, now.Location())
+	if !end.After(start) {
+		// Cross-midnight: everything up to Until belongs to the window that began
+		// yesterday, everything from At onward to the one beginning today.
+		if !now.After(end) {
+			return true
+		}
+		return !now.Before(start)
+	}
+	return !now.Before(start) && !now.After(end)
 }
 
 // parseAt accepts "HH:MM"; anything unparsable (including "") means 00:00.

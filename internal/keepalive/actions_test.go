@@ -199,8 +199,8 @@ func TestLoginSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunRule: %v", err)
 	}
-	if detail != "登录成功" {
-		t.Fatalf("detail = %q, want 登录成功", detail)
+	if !strings.HasPrefix(detail, "登录成功") {
+		t.Fatalf("detail = %q, want 登录成功 prefix", detail)
 	}
 	if !strings.Contains(fake.loginBody, `"alice"`) || !strings.Contains(fake.loginBody, `"s3cret"`) {
 		t.Fatalf("login body missing credentials: %s", fake.loginBody)
@@ -215,7 +215,7 @@ func TestLoginSuccess(t *testing.T) {
 	if st.LastStatus != StatusOK || st.LastRunTS == 0 {
 		t.Fatalf("state = %+v", st)
 	}
-	if st.LastDetail != "登录成功" {
+	if !strings.HasPrefix(st.LastDetail, "登录成功") {
 		t.Fatalf("state detail = %q", st.LastDetail)
 	}
 }

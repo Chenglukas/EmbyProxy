@@ -118,3 +118,44 @@ func TestPositionTicksCappedByRuntime(t *testing.T) {
 		t.Fatalf("capped = %d, want %d", got, int64(5*ticksPerSecond))
 	}
 }
+
+// A failure used to consume the whole EveryDays interval (a 30-day rule stayed
+// quiet for a month after one timeout). It must retry inside the next window.
+func TestShouldRunRetriesFailedRuleSoon(t *testing.T) {
+	rule := storage.KeepaliveRule{EveryDays: 30, At: "03:00", Until: "04:00"}
+	failed := at(2026, 3, 10, 3, 0)
+	st := storage.KeepaliveRuleState{LastRunTS: failed.UnixMilli(), LastStatus: StatusFailed}
+
+	if ShouldRun(failed.Add(time.Minute), rule, st) {
+		t.Fatal("must not hammer a failed rule on the next tick")
+	}
+	if !ShouldRun(failed.Add(failureRetryInterval+time.Minute), rule, st) {
+		t.Fatal("a failed 30-day rule must retry after the backoff")
+	} // 03:06, still inside the 03:00-04:00 window
+	if ShouldRun(at(2026, 3, 10, 15, 0), rule, st) {
+		t.Fatal("retries must stay inside the window")
+	}
+	// A successful run still honours the full interval.
+	okState := storage.KeepaliveRuleState{LastRunTS: failed.UnixMilli(), LastStatus: StatusOK}
+	if ShouldRun(failed.Add(time.Hour), rule, okState) {
+		t.Fatal("a successful run must not repeat inside the interval")
+	}
+}
+
+func TestShouldRunWindowAcrossMidnight(t *testing.T) {
+	rule := storage.KeepaliveRule{EveryDays: 1, At: "23:50", Until: "00:20"}
+	for _, tc := range []struct {
+		hour, minute int
+		want         bool
+	}{
+		{23, 55, true},
+		{0, 10, true},
+		{12, 0, false},
+		{22, 0, false},
+	} {
+		got := ShouldRun(at(2026, 3, 10, tc.hour, tc.minute), rule, storage.KeepaliveRuleState{})
+		if got != tc.want {
+			t.Fatalf("%02d:%02d: ShouldRun = %v, want %v", tc.hour, tc.minute, got, tc.want)
+		}
+	}
+}

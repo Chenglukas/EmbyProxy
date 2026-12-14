@@ -54,7 +54,11 @@ type KeepaliveRule struct {
 	Kind      string `json:"kind"` // login | play | checkin
 	Enabled   bool   `json:"enabled"`
 	EveryDays int    `json:"everyDays"` // 0 or 1 = every day
-	At        string `json:"at"`        // HH:MM, local time
+	At        string `json:"at"`        // HH:MM, start of the execution window
+	// Until closes the execution window (HH:MM, local time). Empty means "any
+	// time after At on the current day". Until < At means the window crosses
+	// midnight (23:00-03:00), which is how a night-time keepalive is written.
+	Until string `json:"until,omitempty"`
 	// play
 	PlaySeconds int    `json:"playSeconds,omitempty"`
 	ItemID      string `json:"itemId,omitempty"`
@@ -72,9 +76,12 @@ const (
 )
 
 type TGConfig struct {
-	Enabled       bool   `json:"enabled"`
-	Token         string `json:"token"`
-	Chat          string `json:"chat"`
+	Enabled bool   `json:"enabled"`
+	Token   string `json:"token"`
+	Chat    string `json:"chat"`
+	// APIBase overrides https://api.telegram.org for networks where the official
+	// endpoint is unreachable (self-hosted Bot API server or a relay).
+	APIBase       string `json:"apiBase,omitempty"`
 	ServerRemark  string `json:"serverRemark"`
 	ReportEnabled bool   `json:"reportEnabled"`
 	ReportTime    string `json:"reportTime"`

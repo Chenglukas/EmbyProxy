@@ -48,13 +48,29 @@ func TestSendAddsServerRemark(t *testing.T) {
 	}
 }
 
+// assertWant accepts either an exact match or a prefix, because the human-facing
+// error strings carry a remediation hint the tests only need to match by head.
+func assertWant(t *testing.T, want, wantPrefix, got string) {
+	t.Helper()
+	if wantPrefix != "" {
+		if !strings.HasPrefix(got, wantPrefix) {
+			t.Fatalf("error = %q, want prefix %q", got, wantPrefix)
+		}
+		return
+	}
+	if got != want {
+		t.Fatalf("error = %q, want %q", got, want)
+	}
+}
+
 func TestSendReportsFailureWithoutToken(t *testing.T) {
 	const token = "123456:secret-bot-token"
 	tests := []struct {
-		name      string
-		cfg       storage.TGConfig
-		transport roundTripFunc
-		want      string
+		name       string
+		cfg        storage.TGConfig
+		transport  roundTripFunc
+		want       string
+		wantPrefix string
 	}{
 		{
 			name: "missing chat",
@@ -68,7 +84,7 @@ func TestSendReportsFailureWithoutToken(t *testing.T) {
 				body := `{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}`
 				return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(body))}, nil
 			},
-			want: "Telegram 返回 400：Bad Request: chat not found",
+			wantPrefix: "Telegram 返回 400：Bad Request: chat not found",
 		},
 		{
 			name: "status without body",
@@ -84,7 +100,7 @@ func TestSendReportsFailureWithoutToken(t *testing.T) {
 			transport: func(req *http.Request) (*http.Response, error) {
 				return nil, errors.New("dial tcp: connection refused")
 			},
-			want: "连接 Telegram 失败：dial tcp: connection refused",
+			wantPrefix: "连接 Telegram 失败：dial tcp: connection refused",
 		},
 	}
 	for _, tt := range tests {
@@ -94,9 +110,7 @@ func TestSendReportsFailureWithoutToken(t *testing.T) {
 			if err == nil {
 				t.Fatal("Send() error = nil")
 			}
-			if err.Error() != tt.want {
-				t.Fatalf("Send() error = %q, want %q", err.Error(), tt.want)
-			}
+			assertWant(t, tt.want, tt.wantPrefix, err.Error())
 			if strings.Contains(err.Error(), "secret-bot-token") {
 				t.Fatalf("Send() error leaks the bot token: %q", err.Error())
 			}
