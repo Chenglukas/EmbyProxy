@@ -32,6 +32,7 @@ type fakeEmby struct {
 
 	calls             []string
 	progressPositions []int64
+	playSessionIDs    []string
 	lastAuthHeader    string
 	lastUserAgent     string
 
@@ -99,8 +100,13 @@ func (f *fakeEmby) handler() http.Handler {
 		_ = json.NewEncoder(w).Encode(map[string]any{"Items": items, "TotalRecordCount": len(items)})
 	})
 	mux.HandleFunc("/Sessions/Playing", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			PlaySessionId string `json:"PlaySessionId"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.mu.Lock()
 		f.calls = append(f.calls, "playing")
+		f.playSessionIDs = append(f.playSessionIDs, body.PlaySessionId)
 		code := f.playingCode
 		f.mu.Unlock()
 		w.WriteHeader(code)
@@ -110,19 +116,26 @@ func (f *fakeEmby) handler() http.Handler {
 	})
 	mux.HandleFunc("/Sessions/Playing/Progress", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			PositionTicks int64 `json:"PositionTicks"`
+			PositionTicks int64  `json:"PositionTicks"`
+			PlaySessionId string `json:"PlaySessionId"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.mu.Lock()
 		f.calls = append(f.calls, "progress")
 		f.progressPositions = append(f.progressPositions, body.PositionTicks)
+		f.playSessionIDs = append(f.playSessionIDs, body.PlaySessionId)
 		code := f.progressCode
 		f.mu.Unlock()
 		w.WriteHeader(code)
 	})
 	mux.HandleFunc("/Sessions/Playing/Stopped", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			PlaySessionId string `json:"PlaySessionId"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.mu.Lock()
 		f.calls = append(f.calls, "stopped")
+		f.playSessionIDs = append(f.playSessionIDs, body.PlaySessionId)
 		code := f.stoppedCode
 		f.mu.Unlock()
 		w.WriteHeader(code)
@@ -284,9 +297,21 @@ func TestPlaySuccessUsesItemAndReportsProgress(t *testing.T) {
 	}
 	fake.mu.Lock()
 	position := fake.progressPositions[0]
+	sessionIDs := append([]string(nil), fake.playSessionIDs...)
 	fake.mu.Unlock()
 	if position != 10*ticksPerSecond {
 		t.Fatalf("progress position = %d, want %d", position, int64(10*ticksPerSecond))
+	}
+	if len(sessionIDs) != 3 {
+		t.Fatalf("playback reports with PlaySessionId = %d, want 3", len(sessionIDs))
+	}
+	for i, id := range sessionIDs {
+		if strings.TrimSpace(id) == "" {
+			t.Fatalf("playback report %d has empty PlaySessionId", i)
+		}
+		if id != sessionIDs[0] {
+			t.Fatalf("playback report %d PlaySessionId = %q, want %q", i, id, sessionIDs[0])
+		}
 	}
 	st := stateOf(t, store, "node1", "r-play")
 	if st.LastStatus != StatusOK {

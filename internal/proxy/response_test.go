@@ -131,43 +131,6 @@ func assertSignedRawLink(t *testing.T, h *Handler, got, origin, selfPrefix, raw 
 	}
 }
 
-func assertRelativeSignedRawLink(t *testing.T, h *Handler, got, selfPrefix, raw string) {
-	t.Helper()
-	u, err := url.Parse(got)
-	if err != nil {
-		t.Fatalf("raw link is invalid URL %q: %v", got, err)
-	}
-	if u.Scheme != "" || u.Host != "" {
-		t.Fatalf("raw link origin = %s://%s, want relative URL", u.Scheme, u.Host)
-	}
-	if wantPath := "/__raw__"; u.Path != wantPath {
-		t.Fatalf("raw link path = %q, want %q", u.Path, wantPath)
-	}
-	q := u.Query()
-	payloadValues := q[rawLinkURLParam]
-	if len(payloadValues) != 1 {
-		t.Fatalf("raw link %s count = %d, want 1", rawLinkURLParam, len(payloadValues))
-	}
-	decoded, err := base64.RawURLEncoding.DecodeString(payloadValues[0])
-	if err != nil {
-		t.Fatalf("raw link payload is invalid base64url: %v", err)
-	}
-	if string(decoded) != raw {
-		t.Fatalf("raw link payload = %q, want %q", decoded, raw)
-	}
-	if len(q[rawLinkExpParam]) != 1 || len(q[rawLinkSigParam]) != 1 {
-		t.Fatalf("raw link signature query is incomplete: %q", u.RawQuery)
-	}
-	req := httptest.NewRequest(http.MethodGet, got, nil)
-	gotRaw, trusted := h.signedRawURLFromQuery(req, selfPrefix)
-	if !trusted || gotRaw != raw {
-		t.Fatalf("signedRawURLFromQuery() = raw %q trusted %v, want %q true", gotRaw, trusted, raw)
-	}
-	if stripped := stripRawLinkSignatureQuery(req.URL.RawQuery); stripped != "" {
-		t.Fatalf("raw link has unexpected non-signature query: %q", stripped)
-	}
-}
-
 func newRawServeHTTPHarness(t *testing.T, cfg config.Config, roundTrip func(*http.Request) (*http.Response, error)) (*Handler, *int) {
 	t.Helper()
 	store := newProxyTestStore(t)
@@ -3307,6 +3270,33 @@ func TestServeHTTPManualRawURLRequiresExternalAllow(t *testing.T) {
 	}
 }
 
+func TestServeHTTPSignedRawURLAcceptsEmbyAliasPath(t *testing.T) {
+	h, rawCalls := newRawServeHTTPHarness(t, config.Config{AdminToken: "test-admin-token"}, func(req *http.Request) (*http.Response, error) {
+		if got, want := req.URL.String(), "http://8.8.8.8/video.mkv?token=x"; got != want {
+			t.Fatalf("upstream raw URL = %q, want %q", got, want)
+		}
+		return textResponse(http.StatusOK, "ok", nil), nil
+	})
+	link := h.signedRawLink("https://proxy.example", "/node/secret", "http://8.8.8.8/video.mkv?token=x")
+	// A client that resolves the old relative "/__raw__" link against its Emby
+	// base URL (/node/secret/emby) requests this path.
+	aliased := strings.Replace(link, "/node/secret/__raw__", "/node/secret/emby/__raw__", 1)
+	if aliased == link {
+		t.Fatalf("signed raw link has unexpected shape: %s", link)
+	}
+	req := httptest.NewRequest(http.MethodGet, aliased, nil)
+	rec := httptest.NewRecorder()
+
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body=%q", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	if *rawCalls != 1 {
+		t.Fatalf("raw direct calls = %d, want 1", *rawCalls)
+	}
+}
+
 func TestServeHTTPSignedRawURLBoundaries(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -3607,9 +3597,9 @@ func TestFinishGeneralResponseRewritesMediaSourceURLsInItemDetails(t *testing.T)
 	if got, want := first["TranscodingUrl"], "/Videos/201602/master.m3u8?MediaSourceId=m1"; got != want {
 		t.Fatalf("TranscodingUrl = %q, want %q", got, want)
 	}
-	assertRelativeSignedRawLink(t, h, first["StreamUrl"].(string), "/node/secret", "https://public.example/Videos/201602/stream.mkv?sig=abc")
+	assertSignedRawLink(t, h, first["StreamUrl"].(string), "https://proxy.example", "/node/secret", "https://public.example/Videos/201602/stream.mkv?sig=abc")
 	second := sources[1].(map[string]any)
-	assertRelativeSignedRawLink(t, h, second["DirectStreamUrl"].(string), "/node/secret", "https://cdn.example/video.mp4?token=x")
+	assertSignedRawLink(t, h, second["DirectStreamUrl"].(string), "https://proxy.example", "/node/secret", "https://cdn.example/video.mp4?token=x")
 	external := payload["ExternalUrls"].([]any)[0].(map[string]any)
 	if got, want := external["Url"], "https://www.imdb.com/title/tt123"; got != want {
 		t.Fatalf("ExternalUrls[0].Url = %q, want %q", got, want)
@@ -3644,7 +3634,7 @@ func TestFinishGeneralResponseRewritesMediaSourceURLsInPlaybackInfo(t *testing.T
 	if got, want := source["TranscodingUrl"], "/videos/1/master.m3u8"; got != want {
 		t.Fatalf("TranscodingUrl = %q, want %q", got, want)
 	}
-	assertRelativeSignedRawLink(t, h, source["StreamUrl"].(string), "/node/secret", "https://unknown.example/stream.mkv")
+	assertSignedRawLink(t, h, source["StreamUrl"].(string), "https://proxy.example", "/node/secret", "https://unknown.example/stream.mkv")
 }
 
 func TestHandleMediaProxyRewritesPlaybackInfoMediaSourceURLs(t *testing.T) {
@@ -3676,7 +3666,7 @@ func TestHandleMediaProxyRewritesPlaybackInfoMediaSourceURLs(t *testing.T) {
 	if got, want := source["TranscodingUrl"], "/videos/1/master.m3u8"; got != want {
 		t.Fatalf("TranscodingUrl = %q, want %q", got, want)
 	}
-	assertRelativeSignedRawLink(t, h, source["StreamUrl"].(string), "/node/secret", "https://cdn.example/video.mp4?token=x")
+	assertSignedRawLink(t, h, source["StreamUrl"].(string), "https://proxy.example", "/node/secret", "https://cdn.example/video.mp4?token=x")
 }
 
 func TestFinishGeneralResponseKeepsMediaSourceURLsWhenDirectExternalEnabled(t *testing.T) {

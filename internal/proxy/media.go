@@ -847,16 +847,11 @@ func rewriteMediaSourceURL(raw, origin, selfPrefix string, base *url.URL, rawLin
 		return u.Path + queryAndHash(u)
 	}
 	if rawLink != nil {
-		link := rawLink(value)
-		linkURL, err := url.Parse(link)
-		if err != nil {
-			return link
-		}
-		rawPath := strings.TrimRight(selfPrefix, "/") + "/__raw__"
-		if linkURL.Path == rawPath {
-			return "/__raw__" + queryAndHash(linkURL)
-		}
-		return linkURL.Path + queryAndHash(linkURL)
+		// Always keep the signed raw link absolute. Clients differ in how they
+		// resolve a root-relative path against an Emby base URL that already has
+		// a path (/node/emby): a bare "/__raw__" then becomes
+		// "/node/emby/__raw__" and misses the raw route registered on the node.
+		return rawLink(value)
 	}
 	return "/__raw__/" + url.QueryEscape(value)
 }

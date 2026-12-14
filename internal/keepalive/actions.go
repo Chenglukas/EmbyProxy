@@ -3,6 +3,8 @@ package keepalive
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -186,8 +188,13 @@ func (r *Runner) doPlay(ctx context.Context, node storage.Node, rule storage.Kee
 	sessionPath := "/Sessions"
 	query := url.Values{}
 	query.Set("api_key", token)
+	// Upstreams (and forks built on stock Emby) key their in-flight playback
+	// state by PlaySessionId; omitting it makes POST /Sessions/Playing fail
+	// with HTTP 400 "Value cannot be null. (Parameter 'key')". Use one ID for
+	// the whole Playing / Progress / Stopped sequence.
+	playSessionID := newPlaySessionID()
 
-	code, payload, err := c.Request(ctx, http.MethodPost, sessionPath+"/Playing", query, token, mustJSON(playBody(itemID, 0)), "application/json")
+	code, payload, err := c.Request(ctx, http.MethodPost, sessionPath+"/Playing", query, token, mustJSON(playBody(itemID, playSessionID, 0)), "application/json")
 	if err != nil {
 		return StatusFailed, "", "开始播放失败: " + err.Error()
 	}
@@ -206,7 +213,7 @@ func (r *Runner) doPlay(ctx context.Context, node storage.Node, rule storage.Kee
 	for played < seconds {
 		select {
 		case <-ctx.Done():
-			r.stopPlayback(context.WithoutCancel(ctx), c, token, playBody(itemID, lastPosition))
+			r.stopPlayback(context.WithoutCancel(ctx), c, token, playBody(itemID, playSessionID, lastPosition))
 			return StatusFailed, "", "播放被中断: " + ctx.Err().Error()
 		case <-ticker.C:
 			played++
@@ -215,18 +222,18 @@ func (r *Runner) doPlay(ctx context.Context, node storage.Node, rule storage.Kee
 		if played%progressEvery != 0 || played >= seconds {
 			continue
 		}
-		code, payload, err = c.Request(ctx, http.MethodPost, sessionPath+"/Playing/Progress", query, token, mustJSON(playBody(itemID, lastPosition)), "application/json")
+		code, payload, err = c.Request(ctx, http.MethodPost, sessionPath+"/Playing/Progress", query, token, mustJSON(playBody(itemID, playSessionID, lastPosition)), "application/json")
 		if err != nil {
-			r.stopPlayback(context.WithoutCancel(ctx), c, token, playBody(itemID, lastPosition))
+			r.stopPlayback(context.WithoutCancel(ctx), c, token, playBody(itemID, playSessionID, lastPosition))
 			return StatusFailed, "", "上报播放进度失败: " + err.Error()
 		}
 		if code < 200 || code > 299 {
-			r.stopPlayback(context.WithoutCancel(ctx), c, token, playBody(itemID, lastPosition))
+			r.stopPlayback(context.WithoutCancel(ctx), c, token, playBody(itemID, playSessionID, lastPosition))
 			return StatusFailed, "", fmt.Sprintf("上报播放进度返回 HTTP %d: %s", code, excerpt(payload))
 		}
 	}
 
-	code, payload, err = c.Request(ctx, http.MethodPost, sessionPath+"/Playing/Stopped", query, token, mustJSON(playBody(itemID, lastPosition)), "application/json")
+	code, payload, err = c.Request(ctx, http.MethodPost, sessionPath+"/Playing/Stopped", query, token, mustJSON(playBody(itemID, playSessionID, lastPosition)), "application/json")
 	if err != nil {
 		return StatusFailed, "", "停止播放失败: " + err.Error()
 	}
@@ -405,10 +412,22 @@ func (r *Runner) stopPlayback(ctx context.Context, c *upstream.Client, token str
 	c.Request(ctx, http.MethodPost, "/Sessions/Playing/Stopped", query, token, mustJSON(body), "application/json")
 }
 
-// playBody builds the Sessions/Playing payload.
-func playBody(itemID string, positionTicks int64) map[string]any {
+// newPlaySessionID returns a fresh opaque ID tying the Playing / Progress /
+// Stopped reports of one keepalive playback together.
+func newPlaySessionID() string {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return hex.EncodeToString(buf[:])
+	}
+	return fmt.Sprintf("ka-%d", time.Now().UnixNano())
+}
+
+// playBody builds the Sessions/Playing payload. PlaySessionId is required by
+// Emby-compatible servers and must stay identical across the whole session.
+func playBody(itemID, playSessionID string, positionTicks int64) map[string]any {
 	return map[string]any{
 		"ItemId":        itemID,
+		"PlaySessionId": playSessionID,
 		"PositionTicks": positionTicks,
 		"CanSeek":       false,
 		"IsPaused":      false,

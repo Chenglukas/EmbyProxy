@@ -738,11 +738,22 @@ func (h *Handler) handleOneTarget(ctx context.Context, r *http.Request, node sto
 		token := strings.TrimPrefix(forwardPath, directPlayLinkPath+"/")
 		return h.handleDirectPlaySignedLink(ctx, r, node, parsed, token, env, reqOrigin)
 	}
-	if forwardPath == "/__raw__" || strings.HasPrefix(forwardPath, "/__raw__/") {
+	// Clients that resolve server-relative paths against an Emby base URL that
+	// ends in "/emby" (for example /node/emby) turn an old "/__raw__" link into
+	// "/node/emby/__raw__". Accept that extra "/emby" segment as an alias so
+	// already issued links keep working instead of being forwarded upstream.
+	rawPath := forwardPath
+	if embyPathRE.MatchString(rawPath) {
+		rawPath = embyPrefixRE.ReplaceAllString(rawPath, "")
+		if rawPath == "" {
+			rawPath = "/"
+		}
+	}
+	if rawPath == "/__raw__" || strings.HasPrefix(rawPath, "/__raw__/") {
 		selfPrefix := routePrefix(parsed.Name, node.Secret)
 		raw, rawLinkTrusted := h.signedRawURLFromQuery(r, selfPrefix)
-		if raw == "" && strings.HasPrefix(forwardPath, "/__raw__/") {
-			raw = strings.TrimPrefix(forwardPath, "/__raw__/")
+		if raw == "" && strings.HasPrefix(rawPath, "/__raw__/") {
+			raw = strings.TrimPrefix(rawPath, "/__raw__/")
 		}
 		u, err := url.Parse(raw)
 		if err != nil || u.Scheme == "" || u.Host == "" {
