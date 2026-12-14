@@ -1,0 +1,25 @@
+# 默认排除所有文件，只放行 Docker 构建实际需要的内容。
+*
+# 显式列出永不应进入构建上下文的东西（上面 `*` 已覆盖，写出来是为了以后
+# 调整白名单时不会手滑把它们放进来）。
+.env
+.env.*
+data/
+bin/
+deploy/
+.github/
+.bench/
+.dsh/
+compose.yml
+README.md
+
+!Dockerfile
+!.dockerignore
+!go.mod
+!go.sum
+
+!cmd
+!cmd/**
+
+!internal
+!internal/**

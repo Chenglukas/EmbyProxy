@@ -1,0 +1,132 @@
+# EmbyProxy 容器编排。
+#
+# 内核参数为什么必须在更外层配：
+#   代理会给每个连接 setsockopt(SO_RCVBUF/SO_SNDBUF) 调大收发缓冲（internal/nettune），
+#   目标值 = 内存预算的 1/256，上限 32 MiB（1 GiB 的机器因此打 4 MiB）。
+#   Linux 会把请求值夹到 net.core.rmem_max / net.core.wmem_max，而很多发行版
+#   默认只有 212992 字节，夹小之后单流带宽会被窗口而不是链路卡住。
+#   内核按 min(请求值, rmem_max/wmem_max) 夹一次（再翻倍记账），所以让 32 MiB
+#   真正生效只要上限 >= 32 MiB；实测 33554432 时 clamped=false effective=33554432。
+#
+# 哪些键能在容器里设（2026-12 实测，Docker 29.6 / kernel 6.6.87）：
+#   ✅ net.core.somaxconn 与 net.ipv4.tcp_rmem / tcp_wmem / tcp_mtu_probing /
+#      tcp_slow_start_after_idle：容器 netns 内可读可写，写在下面即可。
+#   ❌ net.core.rmem_max / wmem_max / rmem_default / wmem_default：不少内核根本
+#      不把它们暴露给子 netns —— 容器内 `ls /proc/sys/net/core` 只剩
+#      somaxconn、rps_default_mask、txrehash、xfrm_*。此时写进 sysctls 会让
+#      容器**直接启动失败**：
+#        open sysctl net.core.rmem_max file: unsafe procfs detected: ...
+#        proc/./sys/net/core/rmem_max: no such file or directory
+#      Docker Desktop（WSL2 后端）是稳定复现的例子：即使 --privileged --net=host
+#      另挂一份 procfs 也看不到。改法只有一个 —— 在跑引擎的那一台上抬：
+#        · 原生 Linux：/etc/sysctl.d/99-embyproxy.conf（见 deploy/sysctl-embyproxy.conf）
+#        · Docker Desktop：deploy/docker-desktop-sysctl.ps1
+#          （等价于 wsl -d docker-desktop -e sh -c "printf %s 33554432 > /proc/sys/net/core/rmem_max"，
+#           注意 Docker Desktop 重启后会回落到 212992，脚本要跟开机/启动一起跑）
+#   容器内到底拿到了多少，程序自己会测：启动日志 event=socketBufferTuned 里的
+#   effective 是在一条临时 socket 上 setsockopt+getsockopt 实测出来的
+#   （effectiveKnown=false 才表示连探测都失败），管理面板的「内核缓冲上限」也
+#   会显示「容器内不可见」而不是谎报未限制。
+#   net.core.netdev_max_backlog 和 fs.file-max 是全局（非 netns）参数，同样只能
+#   放宿主机 /etc/sysctl.d。
+services:
+  app:
+    image: ${EMBYPROXY_IMAGE:-ghcr.io/chenglukas/embyproxy:latest}
+    pull_policy: always
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VERSION: ${VERSION:-dev}
+        COMMIT: ${COMMIT:-unknown}
+        BUILT_AT: ${BUILT_AT:-unknown}
+    container_name: embyproxy
+    # 收尸 + 转发信号；Go 自己没有子进程，但带上没有坏处。
+    init: true
+    restart: unless-stopped
+    # 必须长于程序内部 10s 的 Shutdown 宽限，否则正在跑的请求会被 SIGKILL。
+    stop_grace_period: 25s
+
+    # 内存：socket 缓冲是按连接预留的，而且这部分内核内存记在当前 cgroup 上
+    # （不是 Go 堆）。它曾经是写死的 32 MiB，实测 512 MiB 上限 + 16 条并发流就会
+    # 被 OOMKilled（anon-rss 只有 19 MB，memcg slab_unreclaimable 已到 943 MB）；
+    # 现在程序按 cgroup 内存上限自动选档：< 1.5 GiB 走低内存档（1 GiB 机器上
+    # socket 4 MiB、流预算 170 MB），>= 1.5 GiB 才用满 32 MiB。
+    # 需要硬上限时取消注释（不设则用宿主机的全部内存）：
+    # mem_limit: 2g
+
+    ports:
+      - "${PORT:-8787}:${PORT:-8787}"
+
+    volumes:
+      # SQLite 主库与 -wal / -shm 旁文件、抓包日志、控制台历史、图片缓存全部
+      # 落在这个目录。首启前宿主机目录的属主必须是 10001，否则 SQLite 打不开
+      # 写事务：
+      #   install -d -o 10001 -g 10001 ./data
+      # 另外别把这个目录放在 NFS / SMB / Windows 共享上，SQLite 的文件锁
+      # 语义在那上面不可靠。
+      - ./data:/app/data
+
+    environment:
+      PORT: "${PORT:-8787}"
+      # 零拷贝内核泵（Linux only），默认关闭：splice(2) 在部分内核上会丢掉
+      # 被前一次读取部分消费的 skb 剩余字节，造成流里静默空洞，详见 README
+      # 「吞吐实测与内核泵」。要开就先在自己的内核上跑
+      #   PROXY_SPLICE=on go test ./internal/proxy -run Splice -v
+      # 通过后再取消下一行注释。
+      # PROXY_SPLICE: "on"
+      # DB_PATH 镜像内已默认 /app/data/proxy.db，这里不用重复。
+      # 需要限制 Go 堆时取消注释，取值建议是容器内存上限的 ~80%：
+      # GOMEMLIMIT: "1536MiB"
+
+    env_file:
+      - .env
+
+    # 与镜像里的 USER 一致，写出来是为了让人一眼看到 bind mount 需要对齐的 uid。
+    user: "10001:10001"
+
+    # ------------------------------------------------------------------
+    # 容器 netns 内可写的内核参数
+    #   ⚠ 不要在这里加 net.core.rmem_max / wmem_max / rmem_default /
+    #     wmem_default：不少内核（含 Docker Desktop / WSL2）不把它们暴露给子
+    #     netns，加了会让容器启动失败。这四项在宿主 / VM 上配，见文件头。
+    # ------------------------------------------------------------------
+    sysctls:
+      net.core.somaxconn: 8192
+      net.ipv4.tcp_rmem: "4096 87380 67108864"
+      net.ipv4.tcp_wmem: "4096 65536 67108864"
+      net.ipv4.tcp_mtu_probing: 1
+      net.ipv4.tcp_slow_start_after_idle: 0
+
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+
+    # 程序只写 /app/data（bind mount 覆盖），根文件系统可以只读。
+    # SQLite 的临时表/排序会落 $TMPDIR，所以 /tmp 需要一块可写 tmpfs。
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+
+    security_opt:
+      - no-new-privileges:true
+    # 监听 8787（>1024），不绑定端口、不 raw socket，不需要任何 capability。
+    cap_drop:
+      - ALL
+
+    healthcheck:
+      # 与 Dockerfile 的 HEALTHCHECK 同一个探针，写在这里便于按环境调间隔。
+      # GET /admin 免鉴权返回 200；ADMIN_TOKEN 非法时返回 500，判不健康是预期。
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:${PORT:-8787}/admin || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+    # 防止长跑之后 json-file 日志把磁盘吃满。
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

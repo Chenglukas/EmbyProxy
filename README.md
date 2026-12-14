@@ -1,0 +1,587 @@
+# EmbyProxy · AI 二创版
+
+[![CI](https://github.com/Chenglukas/EmbyProxy/actions/workflows/ci.yml/badge.svg)](https://github.com/Chenglukas/EmbyProxy/actions/workflows/ci.yml)
+[![Release](https://github.com/Chenglukas/EmbyProxy/actions/workflows/release.yml/badge.svg)](https://github.com/Chenglukas/EmbyProxy/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+Emby 反向代理：一个二进制把多个 Emby 节点藏到随机路径后面，带故障转移、302 跟随、
+断点续传、播放统计、上游保号和管理面板。
+
+---
+
+## 关于这个仓库（请先读）
+
+| | |
+| --- | --- |
+| 本仓库 | **AI 二创分支** — 由 AI 在原项目代码基础上二次开发，`Chenglukas/EmbyProxy` |
+| 上游项目 | [hkfires/EmbyProxy](https://github.com/hkfires/EmbyProxy) —— 上游 README 自称 MIT |
+| 更上游 | [chenhr454/emby---worker](https://github.com/chenhr454/emby---worker) —— 上游是在它基础上重写的 |
+
+**和上游一致的部分**：HTTP 路由、节点路径格式、配置项名称与默认值、数据库表结构、
+管理面板的接口协议。所以上游的节点配置、`data/` 目录、Emby 客户端填法都可以直接沿用，
+本分支不需要额外迁移步骤。
+
+**本分支改了什么**：只动了传输正确性、低内存稳定性、持久化边界和容器部署，
+全部有测试或实测支撑，逐条见 [与上游的差异](#与上游的差异)，完整证据在
+[STABILITY-AUDIT.md](STABILITY-AUDIT.md)。功能上不多不少。
+
+> 本工具只做 HTTP 中转，不含任何破解或解密逻辑；请在你自有或获授权的 Emby 服务上使用。
+
+## 目录
+
+- [功能](#功能)
+- [与上游的差异](#与上游的差异)
+- [快速开始](#快速开始)
+- [部署方式一：Docker Compose（推荐）](#部署方式一docker-compose推荐)
+- [部署方式二：纯 Docker](#部署方式二纯-docker)
+- [部署方式三：直接跑二进制](#部署方式三直接跑二进制)
+- [从源码构建](#从源码构建)
+- [配置项](#配置项)
+- [数据、备份与迁移](#数据备份与迁移)
+- [内核参数（带宽上不去的头号原因）](#内核参数带宽上不去的头号原因)
+- [内存预算与低配机器](#内存预算与低配机器)
+- [吞吐实测](#吞吐实测)
+- [排障](#排障)
+- [开发与测试](#开发与测试)
+- [致谢与许可](#致谢与许可)
+
+## 功能
+
+- **节点化反代**：每个 Emby 节点一条随机路径 `/{节点名}/{密钥?}/...`，路径段不符合
+  `^[a-z0-9_-]{1,32}$` 或密钥不对时一律 404，扫不到特征。
+- **故障转移与重定向跟随**：节点组内按优先级切换；上游返回 302 时跟随并可选改写成直链，
+  客户端不会被 302 甩到真实地址。
+- **断点续传**：透传 `Range` / `If-Range` / `Content-Range`，配合跳片后的缓冲回收，
+  拖动进度条不会把上游连接和内存一起拖死。
+- **上游保号**：定时用指定账号播放指定媒体，防止 Emby 因长期不活跃被回收。
+- **播放统计与访问日志**：按用户/节点/客户端统计播放次数与流量；请求日志带
+  `range`、`contentRange`、状态码与耗时；可导出抓包（JSONL）复现问题。
+- **请求头伪装与访问控制**：全局请求头覆盖、UA/客户端白名单、按节点限速、
+  连续失败自动封禁。
+- **Telegram 通知**：节点上下线、保号结果、异常告警。
+- **图片缓存**：海报/剧照本地缓存 + 可选压缩，减少上游请求。
+- **管理面板**：`/admin`，单文件内嵌页面；支持 TOTP 两步验证，会话落库，重启不掉登录。
+- **单文件部署**：纯静态 Go 二进制（`CGO_ENABLED=0`），一个文件 + 一个数据目录即可跑；
+  也提供 amd64/arm64 多架构镜像。
+
+## 与上游的差异
+
+| 改动 | 为什么 | 怎么验证 |
+| --- | --- | --- |
+| **Linux `splice` 零拷贝泵修字节丢失** | 上游在"上一个请求只消费了 skb 的一部分"时，下一次 splice 会从错位处继续，流里出现静默空洞（表现为视频花屏/卡在某一帧，日志无异常）。改成每次请求都把缓冲完整传输，并用字节级测试覆盖 | `PROXY_SPLICE=on go test ./internal/proxy -run Splice -v` |
+| **低内存自动降档** | 上游按连接写死 32 MiB socket 缓冲，1 GiB 机器上十几条并发就被 OOMKilled（anon-rss 才 19 MB，memcg slab 已 943 MB）。现在按 cgroup 内存上限选档，1.5 GiB 以下自动降到 4 MiB 量级 | 启动日志 `event=memoryBudgetResolved` / `event=socketBufferTuned` |
+| **跳片后的三层回收** | 客户端跳片时上游连接还挂着，缓冲不会自己回来。改为：读侧 `abortRead` + 请求结束时 `context.AfterFunc` 拆连接 + 上游 30 秒不吐字节即断开 | 跳片后看 `event=bodyCopyInterrupted`，观察 RSS 回落 |
+| **持久化边界补齐** | 控制台历史原本只存在内存（重启即空）、管理员会话原本重启即掉。现在历史索引从磁盘恢复，会话表落 `proxy_kv`（只存 token 哈希） | 重启容器后刷新面板：历史还在、不用重新登录 |
+| **CI 双平台 + splice 专项** | 上游 CI 只在 ubuntu 跑；splice 是 Linux 专有路径，必须有独立用例 | `.github/workflows/ci.yml` |
+| **容器加固** | 非 root（uid 10001）、只读根文件系统、`cap_drop: ALL`、`no-new-privileges`、内置 healthcheck、`stop_grace_period: 25s`、日志滚动上限、amd64+arm64 双架构 | 本 README 的部署章节 |
+
+配置项、路由、数据库结构**没有**改：新增的持久化复用已有的 `proxy_kv` 表，不需要迁移脚本。
+
+## 快速开始
+
+三选一，都在 5 分钟内跑起来：
+
+| 方式 | 适合 | 需要什么 |
+| --- | --- | --- |
+| [Docker Compose](#部署方式一docker-compose推荐) | 长期跑在服务器/NAS 上（**推荐**） | Docker + Compose v2 |
+| [纯 Docker](#部署方式二纯-docker) | 已有自己的容器管理方式，不想引入 compose 文件 | Docker |
+| [二进制](#部署方式三直接跑二进制) | 不想用容器，或要跑在 ARM/Windows 上 | 一个可执行文件 |
+
+不管哪种方式，跑起来之后都是同一套流程：
+
+1. 浏览器打开 `http://<服务器IP>:8787/admin`；
+2. 粘贴 `ADMIN_TOKEN` 登录；
+3. 「节点」→「新增节点」：填 Emby 上游地址和展示名，需要隐藏路径就设一个访问密钥；
+4. 节点列表的「访问地址」列点小眼睛显示、点「复制」拿走的
+   `http://<你的域名或IP>:8787/<节点名>[/<密钥>]` 就是 Emby 客户端要填的服务器地址；
+5. 「规则」页配访问控制（UA/客户端过滤、限速、失败封禁），「统计」「日志」看流量与请求。
+
+```bash
+# 三个方式共用的自检命令
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8787/admin   # 期望 200
+```
+
+`/admin` 免鉴权返回登录页；`ADMIN_TOKEN` 没配置或还是默认值时它返回 **500**，
+这是刻意的——进程活着但配置是坏的，Docker 的 healthcheck 会因此判 unhealthy。
+
+## 部署方式一：Docker Compose（推荐）
+
+### 1. 准备文件
+
+只需要两个文件 + 一个目录：
+
+```
+EmbyProxy/
+├── compose.yml
+├── .env            # 从 .env.example 复制
+└── data/           # 容器写数据的地方，属主必须是 10001
+```
+
+```bash
+git clone https://github.com/Chenglukas/EmbyProxy.git
+cd EmbyProxy
+cp .env.example .env
+```
+
+### 2. 生成并写入 ADMIN_TOKEN
+
+```bash
+# Linux / macOS / WSL
+TOKEN=$(openssl rand -hex 32)
+sed -i.bak "s|^ADMIN_TOKEN=.*|ADMIN_TOKEN=$TOKEN|" .env && rm -f .env.bak
+```
+
+```powershell
+# Windows PowerShell
+$token = -join (1..32 | ForEach-Object { '{0:x2}' -f (Get-Random -Maximum 256) })
+(Get-Content .env) -replace '^ADMIN_TOKEN=.*', "ADMIN_TOKEN=$token" | Set-Content -Encoding utf8 .env
+```
+
+程序只拒绝两种情况：留空，或保留 `change-me-please`。**不检查长度**，但请用随机长串。
+
+### 3. 建数据目录并对齐属主
+
+容器内以 uid/gid **10001** 运行，bind mount 的宿主机目录属主必须对得上，否则 SQLite
+打不开写事务（启动日志 `event=databaseInitFailed`）：
+
+```bash
+# Linux：这一步不能省（需要 root 或 sudo）
+install -d -o 10001 -g 10001 ./data
+```
+
+Docker Desktop（Windows / macOS）的 bind mount 由虚拟机模拟属主，**通常不需要**这一步；
+万一启动报 `databaseInitFailed`，再按上面的方式处理（Windows 上可用
+`docker run --rm -v "$PWD/data:/data" alpine chown -R 10001:10001 /data` 对齐）。
+
+### 4. 启动
+
+```bash
+docker compose up -d
+docker compose ps            # State=running，Health 先 starting 约 20s，之后 healthy
+docker compose logs -f --tail=50
+```
+
+启动日志里会先出现这几行（goroutine 与主流程交错，相对顺序不保证）：
+
+```
+event=memoryBudgetResolved  source=cgroup2 totalMB=... lowProfile=true socketKB=4096
+event=socketBufferTuned     requested=... effective=... effectiveKnown=true
+event=serverListening       addr=0.0.0.0:8787 db=/app/data/proxy.db
+```
+
+`effective` 比 `requested` 小就是被内核夹了，日志会顺带给 `advice` 字段（怎么抬上限，
+见 [内核参数](#内核参数带宽上不去的头号原因)）。
+
+### 5. 升级 / 停服 / 卸载
+
+```bash
+docker compose pull            # 拉新镜像
+docker compose up -d           # 只重建变化的容器，数据在 ./data 里不动
+docker compose logs --tail=30
+
+docker compose stop            # 停，保留容器
+docker compose down            # 删容器与网络，./data 仍然保留
+rm -rf ./data                  # 真要清空数据才执行，不可恢复
+```
+
+想用固定版本而不是 `latest`：在 `.env` 里加 `EMBYPROXY_IMAGE=ghcr.io/chenglukas/embyproxy:1.2.3`，
+`compose.yml` 会优先用它。
+
+### 6. 换端口
+
+`compose.yml` 里 `PORT` 同时决定**容器内监听端口**和**宿主机映射端口**，所以：
+
+```bash
+# 改宿主端口，容器内仍是 8787
+sed -i 's|"${PORT:-8787}:${PORT:-8787}"|"8080:8787"|' compose.yml
+docker compose up -d
+```
+
+或者直接在 `.env` 里改 `PORT=8080`（两边一起变成 8080，效果一样）。
+
+### 7. 用自己构建的镜像
+
+```bash
+docker build -t embyproxy:local .
+
+# 方式 A：构建并启动（compose 会先 build，然后直接用这个镜像）
+docker compose up -d --build
+
+# 方式 B：镜像已经构建好，指定 image 名
+EMBYPROXY_IMAGE=embyproxy:local docker compose up -d --pull never
+```
+
+> 注意 `compose.yml` 里 `pull_policy: always`：普通 `docker compose up` 会**强制去仓库拉**镜像，
+> 本地标签（`embyproxy:local`）不在仓库里就会报 `pull access denied`。所以上面两条命令
+> 要么带 `--build`，要么带 `--pull never`。
+
+## 部署方式二：纯 Docker
+
+不需要 `compose.yml`，一条 `docker run` 等价于上面的编排。**下面这条命令可以直接复制**，
+只需要替换 `ADMIN_TOKEN`、`/opt/embyproxy/data` 两处：
+
+```bash
+# 1. 数据目录（Linux 上属主必须是 10001）
+sudo install -d -o 10001 -g 10001 /opt/embyproxy/data
+
+# 2. 启动
+docker run -d \
+  --name embyproxy \
+  --init \
+  --restart unless-stopped \
+  -p 8787:8787 \
+  -e PORT=8787 \
+  -e ADMIN_TOKEN='把这里换成 32 位以上随机串' \
+  -e TZ=Asia/Shanghai \
+  -v /opt/embyproxy/data:/app/data \
+  --user 10001:10001 \
+  --read-only \
+  --tmpfs /tmp:rw,size=64m,mode=1777 \
+  --security-opt no-new-privileges:true \
+  --cap-drop ALL \
+  --sysctl net.core.somaxconn=8192 \
+  --sysctl net.ipv4.tcp_rmem="4096 87380 67108864" \
+  --sysctl net.ipv4.tcp_wmem="4096 65536 67108864" \
+  --sysctl net.ipv4.tcp_mtu_probing=1 \
+  --sysctl net.ipv4.tcp_slow_start_after_idle=0 \
+  --ulimit nofile=65536:65536 \
+  --stop-timeout 25 \
+  --log-opt max-size=10m \
+  --log-opt max-file=5 \
+  ghcr.io/chenglukas/embyproxy:latest
+```
+
+每个参数为什么在这里：
+
+| 参数 | 作用 | 去掉会怎样 |
+| --- | --- | --- |
+| `--init` | 收尸 + 转发信号 | 长时间运行后可能留下僵尸进程 |
+| `--user 10001:10001` | 与镜像内用户一致，非 root 运行 | 镜像的 `USER` 仍是 10001，显式写出只是为了提示 bind mount 要对齐 |
+| `--read-only` | 根文件系统只读，程序只写 `/app/data` | 失去"被入侵也改不了系统文件"这层限制 |
+| `--tmpfs /tmp` | SQLite 临时表/排序要写 `$TMPDIR` | 只读根下 SQLite 可能报 `unable to open database file` |
+| `--cap-drop ALL` | 只监听 8787（>1024），不需要任何 capability | 白送一组用不到的特权 |
+| `--sysctl net.ipv4.tcp_*` | 容器 netns 内可写，放宽拥塞窗口与 MTU 探测 | 高延迟链路带宽上不去 |
+| `--ulimit nofile` | 每路播放至少 2 个 fd，默认 1024 不够 | 并发一高就 `too many open files` |
+| `--stop-timeout 25` | 程序内部 Shutdown 宽限 10s，给够时间 | 正在传输的流会被 SIGKILL 打断 |
+| `--log-opt` | 限制 json-file 日志体积 | 跑几个月把磁盘写满 |
+
+> ⚠ **不要**加 `--sysctl net.core.rmem_max=...`：很多内核（含 Docker Desktop / WSL2）
+> 根本不把 `net.core.rmem_max` 暴露给子 netns，加了容器会**启动失败**
+> （`unsafe procfs detected` / `no such file or directory`）。这四项必须在宿主/虚拟机上配，
+> 见 [内核参数](#内核参数带宽上不去的头号原因)。程序自己会用一条临时 socket 实测
+> 真实生效值，不需要你猜。
+
+### 纯 Docker 下的日常操作
+
+```bash
+docker ps --filter name=embyproxy            # STATUS 里应出现 (healthy)
+docker logs --tail=50 embyproxy
+docker inspect --format '{{.State.Health.Status}}' embyproxy
+docker exec embyproxy /app/embyproxy --version
+
+# 升级：拉新镜像 → 删旧容器 → 用同一条 docker run 再起（数据在 /opt/embyproxy/data）
+docker pull ghcr.io/chenglukas/embyproxy:latest
+docker rm -f embyproxy
+# ...重新执行上面的 docker run
+
+# 停 / 删
+docker stop embyproxy
+docker rm embyproxy
+```
+
+升级要重敲一遍 `docker run`，所以建议把这条命令存成 `run.sh` 或直接改用 Compose。
+
+## 部署方式三：直接跑二进制
+
+从 [Releases](https://github.com/Chenglukas/EmbyProxy/releases/latest) 下载对应平台的压缩包：
+
+| 平台 | 文件 |
+| --- | --- |
+| Linux x86-64 | `embyproxy-linux-x64.tar.gz` |
+| Linux x86（32 位） | `embyproxy-linux-x86.tar.gz` |
+| Linux arm64 | `embyproxy-linux-arm64.tar.gz` |
+| Linux armv7 | `embyproxy-linux-armv7.tar.gz` |
+| Windows x64 | `embyproxy-windows-x64.zip` |
+| Windows x86（32 位） | `embyproxy-windows-x86.zip` |
+| Windows arm64 | `embyproxy-windows-arm64.zip` |
+
+压缩包里是二进制 + `.env.example`，以及同一 Release 里的 `sha256sums.txt`。
+
+```bash
+tar -xzf embyproxy-linux-x64.tar.gz
+cp .env.example .env
+sed -i "s|^ADMIN_TOKEN=.*|ADMIN_TOKEN=$(openssl rand -hex 32)|" .env
+./embyproxy --version          # EmbyProxy <tag> (<commit>, built <time>)
+./embyproxy
+```
+
+程序的工作目录就是数据目录的基准：默认 `DB_PATH=./data/proxy.db`，
+控制台历史写 `./data/console-logs.jsonl`，图片缓存写 `./data/image-cache/`。
+换目录跑就把 `DB_PATH` 一起改掉，或者直接在目标目录里启动。
+
+Windows 上双击 exe 也能跑（同目录要有 `.env`），控制台窗口关掉进程就退。
+
+## 从源码构建
+
+```bash
+go version                     # 需要 1.26+（go.mod 写的是 1.26.0）
+go build -trimpath -o embyproxy ./cmd/embyproxy
+./embyproxy --version
+```
+
+交叉编译（不需要 CGO，产物是纯静态二进制）：
+
+```bash
+GOOS=linux  GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o embyproxy ./cmd/embyproxy
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o embyproxy.exe ./cmd/embyproxy
+```
+
+自己做镜像（amd64 + arm64 一起出，构建阶段交叉编译，arm64 只是运行阶段要 QEMU）：
+
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 \
+  --build-arg VERSION=$(git describe --tags --always) \
+  --build-arg COMMIT=$(git rev-parse --short HEAD) \
+  --build-arg BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+  -t embyproxy:local --load .
+```
+
+只在本机构建单架构，去掉 `--platform` 与 `--load` 之外的参数即可。
+
+## 配置项
+
+所有配置都是环境变量（Compose 里走 `.env`）。**标「可选」的留空即用默认值。**
+
+### 基础
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `ADMIN_TOKEN` | 无，**必填** | 管理面板与 API 的凭证。留空或等于 `change-me-please` 时进程直接退出（exit 1）。不校验长度 |
+| `PORT` | `8787` | 监听端口，绑定 `0.0.0.0` |
+| `DB_PATH` | `./data/proxy.db`（镜像内 `/app/data/proxy.db`） | SQLite 路径，父目录不存在会自动创建 |
+| `SERVER_NAME` | 空 | 抓包日志文件名后缀，多实例共用一个目录时用来区分 |
+| `TZ` | `Asia/Shanghai`（镜像内置） | 面板时间显示与保号任务的本地时间 |
+| `ADMIN_2FA_DISABLED` | `false` | 紧急恢复用：`true` 时跳过 2FA 校验。改回 `false` 需重启 |
+| `GOMEMLIMIT` | 空（由内存预算自动设定） | 手动限制 Go 堆，建议容器内存上限的 ~80%，如 `1536MiB` |
+
+### 性能与内存（一般不用动）
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `PROXY_MEMORY_LIMIT_MB` | 自动探测 | 显式声明内存预算（MB）。容器 `memory.max` 不准时用 |
+| `PROXY_GOGC` | 低档 50 / 常规 100 | GC 频率；调低更省内存、更吃 CPU |
+| `PROXY_SOCKET_BUFFER_KB` | 内存预算的 1/256，上限 32768 | 单连接 socket 缓冲请求值（KiB），会被低内存档夹到安全上限 |
+| `PROXY_STREAM_BUDGET_MB` | 低档 170 / 常规 192 | 全站流式拷贝缓冲总量上限 |
+| `PROXY_TTL_MAP_CAP` | 低档 20000 / 常规 100000 | TTL 缓存条目上限 |
+| `PROXY_UPSTREAM_IDLE_SEC` | `30` | 上游多少秒不吐字节就断开（夹在 5..600）。跳片后靠它回收连接 |
+| `PROXY_NO_IDLE_DEADLINE` | 空 | 设为任意非空值即关闭上游空闲断开，**仅排障用** |
+| `PROXY_SPLICE` | `off` | Linux 零拷贝内核泵。要开先在目标内核上跑 `PROXY_SPLICE=on go test ./internal/proxy -run Splice -v` |
+
+### 调试（正常部署别开）
+
+| 变量 | 说明 |
+| --- | --- |
+| `PROXY_DEBUG_COPY` | 打印每次拷贝的读写阻塞耗时 |
+| `PROXY_DRAIN_UPSTREAM` | 额外把上游剩余字节读完再关，用于对比验证 |
+| `PROXY_SPLICE_TRACE` / `PROXY_SPLICE_IDLE` / `PROXY_SPLICE_PIPE_KB` | splice 每流诊断行 / 空闲阈值 / 管道大小 |
+| `PROXY_SOAK` | 长跑压测开关（测试用） |
+
+## 数据、备份与迁移
+
+`data/` 目录里有什么：
+
+| 路径 | 内容 | 少了会怎样 |
+| --- | --- | --- |
+| `proxy.db` + `proxy.db-wal` + `proxy.db-shm` | 全部业务数据：节点、用户、统计、配置、管理员会话 | 配置与统计全丢 |
+| `console-logs.jsonl`（+ 轮转的 `.1`…`.N`） | 控制台历史 | 只是面板上看不到旧日志 |
+| `image-cache/` | 海报/剧照缓存（按 hex 分片存 `.body` + `.json`） | 会被重新从上游拉，可安全删除 |
+| `traffic-captures[-SERVER_NAME].jsonl` | 抓包导出 | 仅影响问题复现 |
+
+**冷备（最稳）**：
+
+```bash
+docker compose stop
+tar -czf embyproxy-data-$(date +%F).tar.gz -C . data
+docker compose start
+```
+
+**热备（不停服）**：SQLite 在 WAL 模式下不能只 `cp proxy.db`——最近的事务还在 `-wal` 里。
+要么连同 `-wal` / `-shm` 一起拷（拷贝期间有写入风险），要么用 SQLite 的在线备份：
+
+```bash
+sqlite3 data/proxy.db ".backup 'backup.db'"     # 宿主机需要装 sqlite3
+```
+
+**迁移到新机器**：停旧容器 → 打包整个 `data/` → 在新机器解包 → 对齐属主
+`chown -R 10001:10001 data` → 起容器。`DB_PATH` 不需要改。
+
+**别把 `data/` 放在 NFS / SMB / Windows 共享目录上**：SQLite 的文件锁语义在网络文件系统上
+不可靠，轻则 `database is locked`，重则库损坏。
+
+## 内核参数（带宽上不去的头号原因）
+
+代理要把每个字节搬两次：一次从上游 socket 出来，一次进客户端 socket。用系统默认缓冲
+（Windows 64 KiB、多数 Linux 208 KiB）时，单条流的速率被"缓冲 ÷ RTT"卡住，而不是被链路卡住：
+512 MiB 的 loopback 单流实测只有 **0.42 GiB/s**，把两端缓冲抬到 16/32 MiB 后到 **1.88 / 2.05 GiB/s**
+（对照：直接传输 2.21 GiB/s）。
+
+程序会自动 `setsockopt(SO_RCVBUF/SO_SNDBUF)` 到内存预算允许的值，但 Linux 会把它夹到
+`net.core.rmem_max` / `wmem_max`（多数发行版默认 **212992**，约 208 KiB）。
+
+### 哪些参数能在容器里设（2026-12 实测，Docker 29.6 / kernel 6.6.87）
+
+| 参数 | 容器 netns 内可写 | 怎么配 |
+| --- | --- | --- |
+| `net.core.somaxconn` | ✅ | 写进 `compose.yml` 的 `sysctls` 或 `docker run --sysctl` |
+| `net.ipv4.tcp_rmem` / `tcp_wmem` | ✅ | 同上 |
+| `net.ipv4.tcp_mtu_probing` | ✅ | 同上 |
+| `net.ipv4.tcp_slow_start_after_idle` | ✅ | 同上 |
+| `net.core.rmem_max` / `wmem_max` / `rmem_default` / `wmem_default` | ❌ **不可写** | 只能在宿主 / Docker Desktop 的 VM 里配 |
+| `net.core.netdev_max_backlog`、`fs.file-max` | ❌（全局参数） | 同上 |
+
+实测依据：容器内 `ls /proc/sys/net/core` 只剩 `somaxconn`、`rps_default_mask`、`txrehash`、
+`xfrm_*`，读 `rmem_max` 直接 `No such file or directory`。此时把它写进 `sysctls` 会让容器
+**启动失败**：
+
+```
+open sysctl net.core.rmem_max file: unsafe procfs detected: ...
+proc/./sys/net/core/rmem_max: no such file or directory
+```
+
+### 原生 Linux 宿主机
+
+```bash
+sudo cp deploy/sysctl-embyproxy.conf /etc/sysctl.d/99-embyproxy.conf
+sudo sysctl --system
+sysctl net.core.rmem_max net.core.wmem_max     # 期望 33554432
+```
+
+`deploy/sysctl-embyproxy.conf` 里是带注释的整套值；只关心最小集的话就三行：
+
+```bash
+net.core.rmem_max = 33554432
+net.core.wmem_max = 33554432
+net.ipv4.tcp_rmem = 4096 87380 67108864
+```
+
+### Docker Desktop（Windows / macOS，WSL2 后端）
+
+内核在 WSL2 里，`/etc/sysctl.d` 不在宿主上。用仓库里的脚本：
+
+```powershell
+# 管理员 PowerShell（在仓库根目录）
+powershell -ExecutionPolicy Bypass -File deploy\docker-desktop-sysctl.ps1
+```
+
+脚本内部就是往 VM 里写 `/proc/sys`（发行版里常常没有 `sysctl` 二进制，所以默认不调它）：
+
+```powershell
+wsl -d docker-desktop -e sh -c "printf '%s' 33554432 > /proc/sys/net/core/rmem_max"
+wsl -d docker-desktop -e sh -c "printf '%s' 33554432 > /proc/sys/net/core/wmem_max"
+```
+
+**Docker Desktop 重启后会回落到 212992**，脚本要跟着开机/启动一起跑（放进任务计划程序）。
+
+### 怎么确认生效
+
+程序不看 `/proc` 猜，而是开一条临时 socket 实测：
+
+```bash
+docker compose logs | grep -E 'memoryBudgetResolved|socketBufferTuned'
+# effective 接近 requested，effectiveKnown=true 即正常
+# effective 明显小于 requested，日志里的 advice 字段就是该执行的 sysctl
+```
+
+面板「系统配置 → 性能 → Socket 缓冲区」里也能看到实测生效值、运行环境与内核上限的
+读取状态（容器内看不到 `rmem_max` 时显示"容器内不可见"，而不是谎报未限制）。
+
+## 内存预算与低配机器
+
+启动时按 `cgroup v2 memory.max` → `cgroup v1` → `/proc/meminfo` 的顺序探测可用内存，
+**≤ 1.5 GiB 走低内存档**，否则走常规档：
+
+| 项目 | 低内存档（≤1.5 GiB） | 常规档（>1.5 GiB） |
+| --- | --- | --- |
+| Go 堆软上限 | 内存的 65% | 内存的 80% |
+| `GOGC` | 50 | 100 |
+| socket 缓冲 | 内存/256（夹在 1..32 MiB，1 GiB → 4 MiB） | 内存/256（夹在 1..32 MiB） |
+| 流式拷贝预算 | 内存/6（夹在 32..192 MB，1 GiB → 170 MB） | 同左（大机器到 192 MB 封顶） |
+| TTL 缓存条目 | 20 000 | 100 000 |
+| 日志环 / 历史文件 | 500 条 / 5 个 | 2000 条 / 20 个 |
+| 空闲连接数 | 8 / 节点 | 64 / 节点 |
+
+单个连接的拷贝缓冲基数 1 MiB，预算不足时自动降到 512 KiB / 256 KiB，再不够就走
+无缓冲直拷——所以低配机器上的表现是"吞吐略降"，不是"直接 OOM"。
+
+想验证选档是否正确：
+
+```bash
+docker compose logs | grep memoryBudgetResolved
+# source=cgroup2 totalMB=1024 lowProfile=true socketKB=4096 streamMB=170
+```
+
+## 吞吐实测
+
+同一台机器、loopback、单流 512 MiB、端到端走代理（数值来自 `internal/nettune` 的注释与
+STABILITY-AUDIT.md，可自行复现）：
+
+| 配置 | 吞吐 |
+| --- | --- |
+| 系统默认缓冲（208 KiB） | 0.42 GiB/s |
+| 两端 16 MiB | 1.88 GiB/s |
+| 两端 32 MiB | **2.05 GiB/s** |
+| 两端 64 MiB | 1.76 GiB/s（过了甜点，回退） |
+| 只抬一侧 | 0.5 ~ 0.9 GiB/s |
+| 直连基线 | 2.21 GiB/s |
+
+结论：32 MiB 是甜点；**两端都要抬**，只抬一侧几乎没收益。
+
+## 排障
+
+| 现象 | 原因 | 处置 |
+| --- | --- | --- |
+| `docker compose ps` 一直 `unhealthy`，日志有 `event=adminTokenConfigInvalid` | `ADMIN_TOKEN` 空着或还是 `change-me-please` | 填一个随机串，`docker compose up -d` 重建 |
+| 启动即退出，日志 `event=databaseInitFailed`，报 `unable to open database file` / `readonly database` | `./data` 属主不是 10001，或挂在 NFS/SMB 上 | `install -d -o 10001 -g 10001 ./data`；换到本地磁盘 |
+| 启动即退出，报 `address already in use` | 8787 被占 | 改 `PORT`，或 `ss -ltnp \| grep 8787` 找占用者 |
+| `/admin` 返回 500 | 同第一条（token 非法时登录页故意 500） | 同上 |
+| 面板能开但播放卡、带宽只有几 MB/s | 内核 socket 上限被夹 | 见[内核参数](#内核参数带宽上不去的头号原因)；看 `socketBufferTuned` 的 `effective` |
+| 视频花屏/卡在固定位置，日志无报错 | 开了 `PROXY_SPLICE` 且内核有 skb 语义差异 | 先关掉 `PROXY_SPLICE` 复跑；确认要在该内核用就跑 splice 专项测试 |
+| 拖动进度条后内存不回落 | 上游连接没断 | 确认 `PROXY_NO_IDLE_DEADLINE` 没被设；看 `PROXY_UPSTREAM_IDLE_SEC` 是否过大 |
+| 并发一高就 `too many open files` | fd 上限 | `--ulimit nofile=65536:65536` |
+| 重启后要重新登录 | 会话没落库 | 正常版本不会；检查 `data/` 是否可写 |
+| 想临时关 2FA 进后台 | 手机丢了/验证器没了 | `.env` 加 `ADMIN_2FA_DISABLED=true` 重启，处理完改回 `false` 再重启 |
+
+看日志的姿势：
+
+```bash
+docker compose logs -f --tail=200 | grep -E 'event=(serverListening|memoryBudgetResolved|socketBufferTuned|databaseInitFailed|bodyCopyInterrupted)'
+```
+
+## 开发与测试
+
+```bash
+go vet ./...
+go build ./...
+go test ./...                                   # 约 60s，含 SQLite 与代理集成测试
+
+# Linux 专有：splice 零拷贝泵的字节级回归 + 压力用例
+PROXY_SPLICE=on go test ./internal/proxy -run 'Splice|Stress' -v
+```
+
+CI（`.github/workflows/ci.yml`）在 ubuntu 与 windows 上各跑一遍 `vet/build/test`，
+Linux 额外跑 splice 专项；打 tag 即触发 Release：六个平台的压缩包 + `sha256sums.txt`
++ 多架构镜像 `ghcr.io/chenglukas/embyproxy:<tag>` 与 `:latest`。
+
+```bash
+# 本地构建镜像，并验证二进制自报版本
+docker build -t embyproxy:local .
+docker run --rm embyproxy:local --version
+```
+
+## 致谢与许可
+
+- 上游项目：[hkfires/EmbyProxy](https://github.com/hkfires/EmbyProxy) —— 本仓库的代码基线
+- 更上游：[chenhr454/emby---worker](https://github.com/chenhr454/emby---worker)
+
+本仓库以 **MIT** 许可发布，见 [LICENSE](LICENSE)（保留上游版权声明，并标注 AI 二创的修改）。
+上游 README 同样声明 MIT。

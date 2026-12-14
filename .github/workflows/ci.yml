@@ -1,0 +1,65 @@
+name: CI
+
+# The release workflow only builds; nothing has ever run the tests. The zero-copy
+# path is Linux-only (splice(2)), so a Windows-only run would skip exactly the code
+# that is easiest to get wrong. Both platforms run, and the Linux job also runs the
+# splice tests with PROXY_SPLICE=on, which is how the drain/handoff byte-exactness
+# assertions get exercised at all.
+
+on:
+  push:
+    branches: ["*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CGO_ENABLED: "0"
+
+jobs:
+  test:
+    name: Test ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            os: ubuntu-latest
+            goos: linux
+            goarch: amd64
+          - name: windows-amd64
+            os: windows-latest
+            goos: windows
+            goarch: amd64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go vet
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: go vet ./...
+
+      - name: build
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: go build ./...
+
+      - name: test
+        run: go test ./... -count=1 -timeout 15m
+
+      # The zero-copy pump is opt-in, so the default run skips it entirely.
+      - name: test (zero-copy pump enabled)
+        if: matrix.goos == 'linux'
+        env:
+          PROXY_SPLICE: "on"
+        run: go test ./internal/proxy -count=1 -timeout 15m -run 'Splice|Stress' -v

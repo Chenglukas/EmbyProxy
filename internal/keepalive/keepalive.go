@@ -1,0 +1,392 @@
+// Package keepalive executes the recurring "keep the upstream account alive"
+// actions configured per node: a login, a playback session of a minimum length,
+// or a plain check-in request.
+//
+// The engine is deliberately stateless apart from storage.KeepaliveRuleState:
+// every decision to run is derived from the rule (EveryDays / At) plus the last
+// run timestamp, so a restart never loses or duplicates a run beyond one tick.
+package keepalive
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"embyproxy/internal/logging"
+	"embyproxy/internal/storage"
+)
+
+const (
+	// uidAdmin is the account the keepalive engine reads nodes from.
+	uidAdmin = "admin"
+
+	// tickInterval is how often the scheduler looks for due rules.
+	tickInterval = 30 * time.Second
+
+	// requestTimeout bounds a single upstream HTTP request.
+	requestTimeout = 20 * time.Second
+
+	// embyUserAgent mimics a real Emby web client so upstream rate limits and
+	// "same client" checks behave like a human session.
+	embyUserAgent = "Emby/4.8.0 (Windows; 10.0) Emby Web/4.8.0"
+
+	defaultPlaySeconds = 120
+	minPlaySeconds     = 5
+	maxPlaySeconds     = 3600
+
+	// progressEvery is the playback progress cadence in seconds of playback.
+	progressEvery = 10
+	// ticksPerSecond is the number of 100ns ticks in one second (Emby unit).
+	ticksPerSecond = 10_000_000
+)
+
+// Rule execution statuses stored in storage.KeepaliveRuleState.LastStatus.
+const (
+	StatusOK      = "ok"
+	StatusFailed  = "failed"
+	StatusSkipped = "skipped"
+	StatusRunning = "running"
+)
+
+// ErrRuleRunning is returned when the same node+rule is already executing.
+var ErrRuleRunning = errors.New("规则正在执行")
+
+// RuleResult is the outcome of one rule execution.
+type RuleResult struct {
+	Node      string `json:"node"`
+	RuleID    string `json:"ruleId"`
+	Status    string `json:"status"`
+	Detail    string `json:"detail,omitempty"`
+	Error     string `json:"error,omitempty"`
+	LastRunTS int64  `json:"lastRunTs"`
+}
+
+// Runner schedules and executes keepalive rules.
+type Runner struct {
+	store  *storage.Store
+	log    *logging.Logger
+	client *http.Client
+	now    func() time.Time
+	// unit is the wall-clock length of one "second" of playback. Production
+	// keeps 1s; tests shrink it so a play rule finishes instantly.
+	unit time.Duration
+
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex
+}
+
+// New builds a runner bound to store. log may be nil.
+func New(store *storage.Store, log *logging.Logger) *Runner {
+	return &Runner{
+		store:  store,
+		log:    log,
+		client: &http.Client{Timeout: requestTimeout},
+		now:    time.Now,
+		unit:   time.Second,
+		locks:  map[string]*sync.Mutex{},
+	}
+}
+
+// Start runs the scheduler loop: one tick every 30 seconds until ctx is done.
+func (r *Runner) Start(ctx context.Context) {
+	ticker := time.NewTicker(tickInterval)
+	go func() {
+		defer ticker.Stop()
+		r.logf("debug", "保号调度已启动", map[string]any{"event": "keepaliveStarted", "tickSeconds": int(tickInterval.Seconds())})
+		for {
+			select {
+			case <-ctx.Done():
+				r.logf("debug", "保号调度已停止", map[string]any{"event": "keepaliveStopped"})
+				return
+			case <-ticker.C:
+				r.Tick(ctx)
+			}
+		}
+	}()
+}
+
+// Tick performs one scheduling pass over every node and rule.
+func (r *Runner) Tick(ctx context.Context) {
+	if r.store == nil {
+		return
+	}
+	nodes, err := r.store.ListNodes(ctx, uidAdmin)
+	if err != nil {
+		r.logf("error", "读取节点失败", map[string]any{"event": "keepaliveListNodesFailed", "error": err.Error()})
+		return
+	}
+	states, err := r.store.ListKeepaliveRuleStates(ctx)
+	if err != nil {
+		// Without the last-run data every rule would look due, so a failed read
+		// must skip the pass instead of firing every rule at once.
+		r.logf("error", "读取保号状态失败", map[string]any{"event": "keepaliveListStatesFailed", "error": err.Error()})
+		return
+	}
+	now := r.now()
+	for _, node := range nodes {
+		for _, rule := range node.KeepaliveRules {
+			if !rule.Enabled {
+				continue
+			}
+			if !ShouldRun(now, rule, states[StateKey(node.Name, rule.ID)]) {
+				continue
+			}
+			res := r.runOnce(ctx, node, rule)
+			r.logResult(res)
+		}
+	}
+}
+
+// RunRule executes one rule synchronously and returns the human readable
+// detail. A failed run returns a non-nil error carrying the same message.
+func (r *Runner) RunRule(ctx context.Context, node storage.Node, rule storage.KeepaliveRule) (string, error) {
+	res := r.RunRuleResult(ctx, node, rule)
+	switch res.Status {
+	case StatusFailed:
+		if res.Error == "" {
+			return res.Detail, errors.New("执行失败")
+		}
+		return res.Detail, errors.New(res.Error)
+	case StatusRunning:
+		return res.Detail, ErrRuleRunning
+	}
+	return res.Detail, nil
+}
+
+// RunRuleResult is RunRule with the full result, so callers can render the
+// exact status (ok / failed / skipped / running).
+func (r *Runner) RunRuleResult(ctx context.Context, node storage.Node, rule storage.KeepaliveRule) RuleResult {
+	return r.runOnce(ctx, node, rule)
+}
+
+// RunNode runs every rule configured on the named node ("立即执行全部"),
+// regardless of Enabled, because the call is an explicit manual trigger.
+func (r *Runner) RunNode(ctx context.Context, nodeName string) []RuleResult {
+	name := strings.ToLower(strings.TrimSpace(nodeName))
+	if r.store == nil {
+		return []RuleResult{{Node: name, Status: StatusFailed, Error: "存储未初始化"}}
+	}
+	node, err := r.store.GetNode(ctx, uidAdmin, name)
+	if err != nil {
+		return []RuleResult{{Node: name, Status: StatusFailed, Error: err.Error()}}
+	}
+	if node == nil {
+		return []RuleResult{{Node: name, Status: StatusFailed, Error: "节点不存在"}}
+	}
+	out := make([]RuleResult, 0, len(node.KeepaliveRules))
+	for _, rule := range node.KeepaliveRules {
+		out = append(out, r.runOnce(ctx, *node, rule))
+	}
+	return out
+}
+
+// RunInBackground executes rules without blocking the caller. A "running"
+// state is written immediately so the UI can show progress, and the final state
+// replaces it when the work finishes. ctx values are kept but its cancellation
+// is detached, because the HTTP request that triggered this returns at once.
+func (r *Runner) RunInBackground(ctx context.Context, node storage.Node, rules []storage.KeepaliveRule) {
+	bg := context.WithoutCancel(ctx)
+	now := r.now().UnixMilli()
+	for _, rule := range rules {
+		if r.store != nil {
+			if err := r.store.SetKeepaliveRuleState(bg, storage.KeepaliveRuleState{
+				Node: node.Name, RuleID: rule.ID, LastRunTS: now,
+				LastStatus: StatusRunning, LastDetail: "执行中",
+			}); err != nil {
+				r.logf("warn", "写入执行中状态失败", map[string]any{"event": "keepaliveStateWriteFailed", "node": node.Name, "ruleId": rule.ID, "error": err.Error()})
+			}
+		}
+	}
+	go func() {
+		for _, rule := range rules {
+			res := r.runOnce(bg, node, rule)
+			r.logResult(res)
+		}
+	}()
+}
+
+// StateKey is the map key storage uses for one node+rule pair.
+func StateKey(node, ruleID string) string {
+	return node + "\x00" + ruleID
+}
+
+// ShouldRun reports whether a rule is due at now.
+//
+// A rule is due when the local clock has passed rule.At on the current day and
+// the last run is at least EveryDays days old. EveryDays <= 0 means daily.
+func ShouldRun(now time.Time, rule storage.KeepaliveRule, st storage.KeepaliveRuleState) bool {
+	every := rule.EveryDays
+	if every <= 0 {
+		every = 1
+	}
+	if st.LastRunTS > 0 {
+		elapsed := now.Sub(time.UnixMilli(st.LastRunTS))
+		if elapsed < time.Duration(every)*24*time.Hour {
+			return false
+		}
+	}
+	hour, minute := parseAt(rule.At)
+	due := time.Date(now.Year(), now.Month(), now.Day(), hour, minute, 0, 0, now.Location())
+	return !now.Before(due)
+}
+
+// parseAt accepts "HH:MM"; anything unparsable (including "") means 00:00.
+func parseAt(at string) (int, int) {
+	parts := strings.SplitN(strings.TrimSpace(at), ":", 2)
+	if len(parts) != 2 {
+		return 0, 0
+	}
+	hour, errHour := strconv.Atoi(strings.TrimSpace(parts[0]))
+	minute, errMinute := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if errHour != nil || errMinute != nil {
+		return 0, 0
+	}
+	if hour < 0 || hour > 23 {
+		hour = 0
+	}
+	if minute < 0 || minute > 59 {
+		minute = 0
+	}
+	return hour, minute
+}
+
+// playSeconds clamps the configured playback length.
+func playSeconds(rule storage.KeepaliveRule) int {
+	n := rule.PlaySeconds
+	if n <= 0 {
+		return defaultPlaySeconds
+	}
+	if n < minPlaySeconds {
+		return minPlaySeconds
+	}
+	if n > maxPlaySeconds {
+		return maxPlaySeconds
+	}
+	return n
+}
+
+// runOnce takes the per node+rule lock, executes, and persists the state.
+func (r *Runner) runOnce(ctx context.Context, node storage.Node, rule storage.KeepaliveRule) (res RuleResult) {
+	key := StateKey(node.Name, rule.ID)
+	if !r.tryLock(key) {
+		return RuleResult{
+			Node: node.Name, RuleID: rule.ID, Status: StatusRunning,
+			Detail: "上一次执行尚未结束", LastRunTS: r.now().UnixMilli(),
+		}
+	}
+	defer r.unlock(key)
+
+	defer func() {
+		// A single malformed rule must never take down the tick loop.
+		if p := recover(); p != nil {
+			res = RuleResult{
+				Node: node.Name, RuleID: rule.ID, Status: StatusFailed,
+				Error: fmt.Sprintf("规则执行异常: %v", p), LastRunTS: r.now().UnixMilli(),
+			}
+			r.persist(res)
+			r.logResult(res)
+		}
+	}()
+
+	started := r.now().UnixMilli()
+	status, detail, errText := r.execute(ctx, node, rule)
+	res = RuleResult{Node: node.Name, RuleID: rule.ID, Status: status, Detail: detail, Error: errText, LastRunTS: started}
+	r.persist(res)
+	return res
+}
+
+func (r *Runner) persist(res RuleResult) {
+	if r.store == nil {
+		return
+	}
+	// The write must survive a cancelled request context: an aborted play still
+	// has to record its failure.
+	ctx := context.WithoutCancel(context.Background())
+	if err := r.store.SetKeepaliveRuleState(ctx, storage.KeepaliveRuleState{
+		Node:       res.Node,
+		RuleID:     res.RuleID,
+		LastRunTS:  res.LastRunTS,
+		LastStatus: res.Status,
+		LastError:  res.Error,
+		LastDetail: res.Detail,
+	}); err != nil {
+		r.logf("warn", "写入保号状态失败", map[string]any{"event": "keepaliveStateWriteFailed", "node": res.Node, "ruleId": res.RuleID, "error": err.Error()})
+	}
+}
+
+func (r *Runner) logResult(res RuleResult) {
+	switch res.Status {
+	case StatusFailed:
+		r.logf("warn", "保号规则失败", map[string]any{
+			"event": "keepaliveRuleFailed", "node": res.Node, "ruleId": res.RuleID,
+			"detail": res.Detail, "error": res.Error,
+		})
+	case StatusSkipped:
+		r.logf("warn", "保号规则已跳过", map[string]any{
+			"event": "keepaliveRuleSkipped", "node": res.Node, "ruleId": res.RuleID,
+			"detail": res.Detail,
+		})
+	case StatusRunning:
+		r.logf("info", "保号规则已在执行", map[string]any{
+			"event": "keepaliveRuleRunning", "node": res.Node, "ruleId": res.RuleID,
+		})
+	default:
+		r.logf("info", "保号规则执行完成", map[string]any{
+			"event": "keepaliveRuleOK", "node": res.Node, "ruleId": res.RuleID, "detail": res.Detail,
+		})
+	}
+}
+
+func (r *Runner) logf(level, msg string, meta map[string]any) {
+	if r.log == nil {
+		return
+	}
+	switch level {
+	case "error":
+		r.log.Error("keepalive", msg, meta)
+	case "warn":
+		r.log.Warn("keepalive", msg, meta)
+	case "debug":
+		r.log.Debug("keepalive", msg, meta)
+	default:
+		r.log.Info("keepalive", msg, meta)
+	}
+}
+
+func (r *Runner) tryLock(key string) bool {
+	r.mu.Lock()
+	lock, ok := r.locks[key]
+	if !ok {
+		lock = &sync.Mutex{}
+		r.locks[key] = lock
+	}
+	r.mu.Unlock()
+	return lock.TryLock()
+}
+
+func (r *Runner) unlock(key string) {
+	r.mu.Lock()
+	lock := r.locks[key]
+	r.mu.Unlock()
+	if lock != nil {
+		lock.Unlock()
+	}
+}
+
+// SortedResults orders results for stable API output.
+func SortedResults(in []RuleResult) []RuleResult {
+	out := append([]RuleResult(nil), in...)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Node != out[j].Node {
+			return out[i].Node < out[j].Node
+		}
+		return out[i].RuleID < out[j].RuleID
+	})
+	return out
+}
