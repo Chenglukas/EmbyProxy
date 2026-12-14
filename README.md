@@ -309,9 +309,10 @@ docker rm embyproxy
 
 ```bash
 tar -xzf embyproxy-linux-x64.tar.gz
+mv embyproxy-linux-x64 embyproxy      # 压缩包里是平铺的二进制 + .env.example
 cp .env.example .env
 sed -i "s|^ADMIN_TOKEN=.*|ADMIN_TOKEN=$(openssl rand -hex 32)|" .env
-./embyproxy --version          # EmbyProxy <tag> (<commit>, built <time>)
+./embyproxy --version          # EmbyProxy v0.1.0 (072b544, built 2026-12-14T11:16:11+08:00)
 ./embyproxy
 ```
 
