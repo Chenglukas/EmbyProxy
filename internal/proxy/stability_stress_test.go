@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1249,14 +1250,33 @@ func TestStressSoakMixedTraffic(t *testing.T) {
 		t.Logf("t=%5.1fs goroutines=%3d heap=%6.1f MiB reserved=%.1f MiB", s.at.Seconds(), s.goros, s.heapMiB, float64(s.reserved)/(1024*1024))
 	}
 	if n := len(samples); n >= 6 {
-		early := samples[n/4]
-		late := samples[n-1]
-		t.Logf("首段 goroutines=%d heap=%.1f MiB → 末段 goroutines=%d heap=%.1f MiB", early.goros, early.heapMiB, late.goros, late.heapMiB)
-		if late.goros > early.goros+40 {
-			t.Fatalf("goroutine 随时间上涨: %d → %d", early.goros, late.goros)
+		// 判断的是"有没有随时间持续上涨"，不是某一趟的瞬时值：这里 16 个并发客户端
+		// （其中 4 个每轮都新建连接）会让连接池反复扩缩，单点采样上下浮动几十个
+		// goroutine 属于正常抖动（本机实测 185～236 来回跳）。所以取前 1/3 与后 1/3
+		// 的中位数比较，容差随观测窗口增长（12s 窗口约 72 个）；真按每次请求漏一个
+		// goroutine，12s 内早就远超这个量。
+		early, late := samples[:n/3], samples[2*n/3:]
+		earlyGoros := make([]int, len(early))
+		lateGoros := make([]int, len(late))
+		earlyHeap := make([]float64, len(early))
+		lateHeap := make([]float64, len(late))
+		for i, s := range early {
+			earlyGoros[i], earlyHeap[i] = s.goros, s.heapMiB
 		}
-		if late.heapMiB > early.heapMiB*2+128 {
-			t.Fatalf("堆随时间上涨: %.1f MiB → %.1f MiB", early.heapMiB, late.heapMiB)
+		for i, s := range late {
+			lateGoros[i], lateHeap[i] = s.goros, s.heapMiB
+		}
+		g0, g1 := medianInt(earlyGoros), medianInt(lateGoros)
+		h0, h1 := medianFloat(earlyHeap), medianFloat(lateHeap)
+		spanSec := late[len(late)-1].at.Seconds() - early[0].at.Seconds()
+		slack := 24.0 + 4*spanSec
+		t.Logf("前段(中位数) goroutines=%d heap=%.1f MiB → 后段(中位数) goroutines=%d heap=%.1f MiB，容差 +%.0f 个",
+			g0, h0, g1, h1, slack)
+		if float64(g1) > float64(g0)+slack {
+			t.Fatalf("goroutine 随时间上涨: %d → %d（容差 +%.0f）", g0, g1, slack)
+		}
+		if h1 > h0*2+128 {
+			t.Fatalf("堆随时间上涨: %.1f MiB → %.1f MiB", h0, h1)
 		}
 	}
 	if got := failures.Load(); got != 0 {
@@ -1274,4 +1294,23 @@ func TestStressSoakMixedTraffic(t *testing.T) {
 	if reserved := waitForStreamBudget(t, 0); reserved != 0 {
 		t.Fatalf("缓冲预算未归还: %d", reserved)
 	}
+}
+
+// medianInt / medianFloat 取一组采样值的中位数，用来抵掉单个采样点的抖动。
+func medianInt(xs []int) int {
+	if len(xs) == 0 {
+		return 0
+	}
+	cp := append([]int(nil), xs...)
+	sort.Ints(cp)
+	return cp[(len(cp)-1)/2]
+}
+
+func medianFloat(xs []float64) float64 {
+	if len(xs) == 0 {
+		return 0
+	}
+	cp := append([]float64(nil), xs...)
+	sort.Float64s(cp)
+	return cp[(len(cp)-1)/2]
 }

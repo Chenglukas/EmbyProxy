@@ -109,6 +109,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          # 变更列表要用 git describe 找上一个 tag，所以必须带完整历史和 tag。
+          fetch-depth: 0
 
       - name: Download artifacts
         uses: actions/download-artifact@v8
@@ -124,13 +127,11 @@ jobs:
           sha256sum * > sha256sums.txt
 
       # 正文由 .github/release-notes-template.md 渲染（署名、镜像、二进制用法固定），
-      # 再追加 GitHub 自己算的 "What's Changed"，避免每次手写或只剩提交标题。
+      # 末尾再按上一个 tag 自动追加提交列表，免得每次手写。
       - name: Render release notes
         shell: bash
         env:
           TAG_NAME: ${{ github.ref_name }}
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
           image="${REGISTRY}/$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')/embyproxy"
@@ -139,17 +140,27 @@ jobs:
               -e "s|{{REPO_URL}}|${REPO_URL}|g" \
               .github/release-notes-template.md > release-notes.md
 
-          # 省略 previous_tag_name 时 GitHub 会拿上一个 Release 当基线；首个版本则列全部提交。
-          if gh api "repos/${GH_REPO}/releases/generate-notes" -f tag_name="${TAG_NAME}" > generated.json; then
-            body="$(jq -r '.body // ""' generated.json)"
-            if [ -n "${body}" ]; then
-              printf '\n%s\n' "${body}" >> release-notes.md
-            fi
+          # 模板头部的说明注释不写给读者看，渲染后删掉，并把开头空行压掉。
+          sed -i '/^<!--$/,/^-->$/d' release-notes.md
+          sed -i '1{/^$/d}' release-notes.md
+
+          # 变更列表直接用 git log 算：本仓库走的是直接提 main + 打 tag，没有 PR，
+          # GitHub 的自动生成只会给一行 Full Changelog，看不出改了什么。
+          prev="$(git describe --tags --abbrev=0 "${TAG_NAME}^" 2>/dev/null || true)"
+          if [ -n "${prev}" ]; then
+            {
+              echo
+              echo "**完整对比**：${REPO_URL}/compare/${prev}...${TAG_NAME}"
+              echo
+            } >> release-notes.md
+            git log --no-merges --pretty='- %s (`%h`)' "${prev}..${TAG_NAME}" >> release-notes.md
+            echo "变更基线 ${prev}"
           else
-            echo "generate-notes 调用失败，正文只保留模板部分" >&2
+            printf '\n首个版本，无对比基线。\n' >> release-notes.md
+            echo "没有上一个 tag，按首版处理"
           fi
-          echo "--- release-notes.md 前 20 行 ---"
-          head -20 release-notes.md
+          echo "--- release-notes.md ---"
+          cat release-notes.md
 
       - name: Publish release assets
         shell: bash
