@@ -379,11 +379,15 @@ func TestAuthRoutesSuppressTrafficCapture(t *testing.T) {
 
 func indexFunctionBlock(t *testing.T, startMarker, endMarker string) string {
 	t.Helper()
-	start := strings.Index(indexHTML, startMarker)
+	// index.html 是 go:embed 进二进制的，行尾取决于检出方式（.gitattributes 钉了
+	// LF，但老的工作区仍可能是 CRLF）。这里统一成 LF，否则以 "\n}\n\n" 结尾的
+	// endMarker 在 CRLF 检出下永远匹配不到。
+	html := strings.ReplaceAll(indexHTML, "\r\n", "\n")
+	start := strings.Index(html, startMarker)
 	if start < 0 {
 		t.Fatalf("indexHTML missing function marker %q", startMarker)
 	}
-	tail := indexHTML[start:]
+	tail := html[start:]
 	end := strings.Index(tail, endMarker)
 	if end < 0 {
 		t.Fatalf("indexHTML function %q is incomplete", startMarker)

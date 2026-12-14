@@ -132,7 +132,10 @@ func splicePump(src, dst *net.TCPConn, want int64) (int64, error) {
 		var spliceErr error
 		_ = src.SetReadDeadline(time.Now().Add(readIdle))
 		pollErr := srcRaw.Read(func(fd uintptr) bool {
-			n, spliceErr = unix.Splice(int(fd), nil, pipe[1], nil, int(chunk), spliceFlags)
+			// unix.Splice 返回 int：32 位平台（linux/386、linux/arm）上它小于
+			// int64，直接赋给 n 会编译失败，所以先接住再显式转换。
+			wrote, err := unix.Splice(int(fd), nil, pipe[1], nil, int(chunk), spliceFlags)
+			n, spliceErr = int64(wrote), err
 			return spliceErr != unix.EAGAIN
 		})
 		calls++
@@ -166,7 +169,8 @@ func splicePump(src, dst *net.TCPConn, want int64) (int64, error) {
 			var writeErr error
 			_ = dst.SetWriteDeadline(time.Now().Add(writeIdle))
 			pollErr := dstRaw.Write(func(fd uintptr) bool {
-				m, writeErr = unix.Splice(pipe[0], nil, int(fd), nil, int(n-sent), spliceFlags)
+				wrote, err := unix.Splice(pipe[0], nil, int(fd), nil, int(n-sent), spliceFlags)
+				m, writeErr = int64(wrote), err
 				return writeErr != unix.EAGAIN
 			})
 			if pollErr != nil {
