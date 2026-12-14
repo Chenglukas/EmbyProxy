@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"/>
-<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
 <title>Emby Management</title>
 <style>
 /* ────────────────────────────────────────────────────────────────
@@ -1259,6 +1259,331 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
 .node-table th:nth-child(6), .node-table td:nth-child(6) { width: 150px; }
 .node-table th:nth-child(7), .node-table td:nth-child(7) { width: 78px; }
 .node-table th:nth-child(8), .node-table td:nth-child(8) { width: 118px; }
+/* ── mobile / narrow-screen adaptation (appended so it wins by source order) ── */
+.mobile-nav { display: none; position: fixed; left: 0; right: 0; bottom: 0; z-index: 55;
+  padding-bottom: calc(4px + env(safe-area-inset-bottom));
+}
+.mobile-nav[hidden] { display: none !important; }
+.mobile-nav {
+  background: var(--surface); border-top: 1px solid var(--line);
+  padding: 4px 6px calc(4px + env(safe-area-inset-bottom));
+  box-shadow: 0 -1px 6px rgba(40, 38, 32, .04);
+}
+.mobile-nav-inner { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 2px; }
+.mobile-nav-button { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+  min-height: 48px; padding: 4px 2px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--ink-3); font: inherit; font-size: 11px; line-height: 1.1; cursor: pointer;
+}
+.mobile-nav-button svg { width: 21px; height: 21px; display: block; }
+.mobile-nav-button.active { color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+.stats-mobile-sort { display: none; }
+.mobile-order-actions { display: none; }
+body.modal-open { overflow: hidden; }
+
+@media (max-width: 860px) {
+  #app { height: 100vh; height: 100dvh; }
+  #loginWrap { min-height: 100vh; min-height: 100dvh; }
+  .shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); padding-bottom: calc(58px + env(safe-area-inset-bottom)); }
+  .auth-board { grid-template-columns: 1fr; }
+  .config-shell { grid-template-columns: 1fr; }
+  .config-map { border-right: 0; border-bottom: 1px solid var(--line); }
+  .form-grid, .section-grid, .identity-policy { grid-template-columns: 1fr; }
+  .ka-rule { grid-template-columns: 1fr; }
+  .deck { padding: 12px 14px 20px; }
+  .ops-head { padding: 0 14px; }
+  .title-plate p, .title-code, .rail-version { display: none; }
+  .mobile-nav { display: block; }
+
+  /* app bar replaces the icon-only rail on phones */
+  .command-rail {
+    height: 50px; width: auto; position: relative; top: auto;
+    flex-direction: row; align-items: center; gap: 8px;
+    padding: 0 12px; border-right: 0; border-bottom: 1px solid var(--line);
+    background: var(--surface); z-index: 30;
+  }
+  .rail-logo { padding: 0; font-size: 14px; }
+  .rail-logo::after { display: inline; }
+  .rail-logo svg { width: 20px; height: 20px; }
+  .rail-nav { display: none; }
+  .rail-bottom { margin-left: auto; padding: 0; flex-direction: row; gap: 4px; align-items: center; }
+  .rail-mini { min-height: 44px; min-width: 44px; padding: 0 10px; justify-content: center; }
+  .rail-mini span { display: inline; }
+  .rail-mini.danger { color: var(--danger); }
+  .emergency-banner { padding: 8px 12px; font-size: 12px; }
+
+  .ops-head { height: 48px; gap: 8px; padding: 0 12px; }
+  .title-plate { flex: 1 1 auto; min-width: 0; gap: 0; }
+  .title-plate h1 { font-size: 16px; overflow: hidden; text-overflow: ellipsis; }
+  .status-strip { flex: none; gap: 0; }
+  .status-cell { padding: 0 8px; gap: 4px; }
+  .status-cell b { font-size: 13px; }
+  .status-strip .status-cell:last-child { padding: 0 0 0 8px; }
+  #topRefresh { min-height: 44px; padding: 0 10px; }
+
+  /* touch primitives: 44px targets, 16px fields (no iOS focus zoom) */
+  .btn, .primary-action, .rail-mini, .chip-button, .sheet-close { min-height: 44px; padding: 0 14px; font-size: 13px; }
+  .btn-sm { min-height: 44px; padding: 0 12px; font-size: 13px; }
+  .row-action { min-height: 44px; padding: 0 10px; font-size: 13px; }
+  input[type=text], input[type=password], input[type=number], input[type=time], input[type=search],
+  input:not([type]), select, textarea {
+    font-size: 16px; min-height: 44px; padding: 10px 12px; line-height: 1.35;
+  }
+  textarea { min-height: 96px; }
+  select { padding-right: 32px; background-position: right 12px center; }
+  input[type=checkbox] { width: 20px; height: 20px; }
+  input[type=checkbox]:checked::after { left: 6.5px; top: 3px; width: 5px; height: 9px; }
+  .inline-check { min-height: 44px; }
+  .policy-switch { min-height: 44px; gap: 10px; padding: 4px 0; align-items: flex-start; }
+  .policy-switch input[type=checkbox] { flex: none; margin-top: 1px; }
+  .toggle-row { min-height: 44px; gap: 10px; align-items: center; font-size: 13px; padding: 2px 0; }
+  .toggle-row input[type=checkbox] { flex: none; }
+  .collapse-section { min-height: 44px; align-items: center; }
+  .segmented label { display: flex; align-items: center; justify-content: center; min-height: 44px; padding: 10px 6px; font-size: 13px; }
+  .batch-tray.visible { display: flex; flex-direction: column; align-items: stretch; gap: 8px; padding: 10px 12px; }
+  .batch-tray .batch-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; width: 100%; }
+  .batch-tray .batch-actions .btn { width: 100%; justify-content: center; }
+  .form-hint { display: block; margin-top: 2px; font-size: 11.5px; line-height: 1.5; white-space: normal; }
+  .select-input { max-width: none; }
+
+  /* node command bar: stacked search/filter and comfortable 2-up actions */
+  .command-bar { flex-direction: column; align-items: stretch; gap: 8px; padding-bottom: 10px; }
+  .query-pack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; width: 100%; }
+  .search-field { min-width: 0; width: 100%; }
+  .query-pack select { width: 100%; }
+  .command-bar .action-pack { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; width: 100%; }
+  .command-bar .action-pack > * { width: 100%; justify-content: center; }
+  .command-bar .action-pack .primary-action { grid-column: 1 / -1; }
+
+  /* overview signals: 2x2 instead of four squeezed columns */
+  .signal-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0; margin-bottom: 10px;
+    border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--surface); }
+  .signal { padding: 10px 12px; margin: 0; gap: 8px; align-items: baseline; min-width: 0;
+    border-right: 0; border-bottom: 1px solid var(--line-soft); }
+  .signal:nth-child(odd) { border-right: 1px solid var(--line-soft); }
+  .signal:nth-last-child(-n+2) { border-bottom: 0; }
+  .signal b { flex: none; min-width: 1.1em; text-align: right; font-size: 20px; }
+  .signal > div { min-width: 0; }
+  .signal span { font-size: 12.5px; line-height: 1.35; }
+  .signal em { font-size: 11.5px; line-height: 1.35; }
+
+  /* tables become cards */
+  .node-table, .node-table tbody, .data-table, .data-table table, .data-table tbody { display: block; width: 100%; }
+  .node-table thead, .data-table thead { display: none; }
+  .node-table, .data-table { border: 0; background: none; overflow: visible; }
+  .node-table tbody, .data-table tbody { display: flex; flex-direction: column; gap: 10px; }
+  .node-table tbody tr.route-row {
+    display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 0;
+    padding: 8px 12px 12px; height: auto;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+    box-shadow: 0 1px 2px rgba(40, 38, 32, .03);
+  }
+  .node-table tbody tr.route-row.focused { border-color: var(--accent); }
+  .node-table tbody tr.route-row.selected { background: var(--surface-2, #f5f4f1); }
+  .node-table tbody tr.table-empty-row, .data-table tbody tr.table-empty-row { display: block; padding: 0; border: 0; box-shadow: none; background: none; }
+  .node-table tbody tr.table-empty-row td, .data-table tbody tr.table-empty-row td { display: block; width: 100% !important; max-width: none !important; height: auto !important; padding: 0; text-align: center; }
+  .node-table tbody tr.route-row > td, .data-table tbody tr > td {
+    display: flex; flex-direction: column; align-items: flex-start; justify-content: flex-start;
+    gap: 4px; width: auto !important; min-width: 0; max-width: none !important; height: auto !important;
+    padding: 8px 0; border: 0; border-bottom: 1px solid var(--line-soft);
+    text-align: left; white-space: normal; overflow-wrap: anywhere; line-height: 1.5;
+  }
+  .node-table tbody tr.route-row > td:last-child, .data-table tbody tr > td:last-child { border-bottom: 0; }
+  .node-table td::before, .data-table tbody td[data-label]::before {
+    content: attr(data-label); display: block; flex: none;
+    font-size: 11px; font-weight: 500; letter-spacing: .02em; color: var(--ink-3);
+    white-space: normal;
+  }
+  .node-table td.cell-tools { grid-column: 1 / -1; flex-direction: row; align-items: center; padding: 2px 0 4px; }
+  .node-table td.cell-tools::before { display: none; }
+  .node-table td.cell-identity, .node-table td.cell-proxy, .node-table td.cell-strategy, .node-table td.cell-latency, .node-table td.cell-actions { grid-column: 1 / -1; }
+  .node-table td.cell-direct, .node-table td.cell-keepalive { grid-column: span 3; }
+  .node-table td.cell-direct { border-right: 1px solid var(--line-soft); padding-right: 10px; margin-right: 0; }
+  .node-table td.cell-keepalive { padding-left: 10px; }
+  .node-table td.cell-identity .identity { min-width: 0; }
+  .node-table td.cell-identity .identity strong { font-size: 15px; }
+  .node-table .identity small { white-space: normal; overflow-wrap: anywhere; }
+  .node-table td.cell-proxy .proxy-line { width: 100%; align-items: center; gap: 4px; }
+  .node-table .proxy-text { max-width: none; flex: 1 1 auto; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+  .node-table .route-tools { width: 100%; gap: 8px; }
+  .node-table .drag-handle { display: none; }
+  .node-table .row-check { width: 22px; height: 22px; position: relative; }
+  .node-table .row-check::before { content: ""; position: absolute; inset: -11px; }
+  .node-table .fav-star { width: 44px; height: 44px; font-size: 20px; margin-left: auto; }
+  .node-table .reveal-button, .node-table .copy-button { min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; padding: 0; }
+  .node-table td.cell-latency .check-action { width: 100%; justify-content: center; }
+  .node-table td.cell-actions { padding-bottom: 0; }
+  .node-table .row-actions { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; width: 100%; white-space: normal; }
+  .node-table .row-actions .btn { width: 100%; justify-content: center; padding: 0 4px; border-color: var(--line); background: var(--surface); }
+  .node-table .row-actions .row-action { border-color: var(--line); }
+  .node-table .row-actions .row-action.danger { color: var(--danger); }
+  .node-table .row-actions .btn:disabled { opacity: .35; }
+  .mobile-order-actions { display: contents; }
+  .chip-pack { flex-wrap: wrap; }
+  .row-actions { white-space: normal; }
+
+  .data-table tbody tr > td { flex-direction: row; align-items: flex-start; justify-content: space-between; gap: 12px; text-align: right; width: auto !important; }
+  .data-table tbody td::before { flex: 0 0 66px; padding-top: 1px; text-align: left; }
+  .data-table tbody td > * { min-width: 0; }
+  .data-table tbody tr > td.table-empty { display: block; text-align: center; padding: 24px 10px; }
+  .data-table tbody tr > td.table-empty::before { display: none; }
+  .rules-table .ka-param { max-width: none; white-space: normal; overflow: visible; text-overflow: clip; }
+  .rules-table .ka-state { white-space: normal; overflow: visible; text-overflow: clip; }
+  .rules-table .row-actions { flex-wrap: wrap; }
+  .rules-table .row-actions .btn { min-height: 44px; }
+
+  /* stats */
+  .stats-deck { gap: 12px; }
+  .stats-top { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "days refresh" "sort sort"; gap: 8px; align-items: center; }
+  #statsDays { grid-area: days; width: 100%; max-width: none; }
+  .stats-top > .action-pack { grid-area: refresh; }
+  .stats-mobile-sort { grid-area: sort; display: flex; gap: 8px; align-items: center; }
+  .stats-mobile-sort select { flex: 1 1 auto; min-width: 0; width: auto; }
+  .stats-mobile-sort .btn { flex: none; min-width: 88px; justify-content: center; }
+  .stats-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--surface); }
+  .stat-block { padding: 12px; margin: 0; border-right: 0; border-bottom: 1px solid var(--line-soft); min-width: 0; }
+  .stat-block:nth-child(odd) { border-right: 1px solid var(--line-soft); }
+  .stat-block:nth-last-child(-n+2) { border-bottom: 0; }
+  .stat-block b { font-size: 20px; }
+  .stat-block span { font-size: 12px; }
+
+  /* rules */
+  .rules-head { flex-direction: column; align-items: stretch; gap: 8px; }
+  .rules-hint { font-size: 12.5px; line-height: 1.6; }
+  .rules-head .action-pack { display: flex; width: 100%; }
+  .rules-head .action-pack .btn { flex: 1; justify-content: center; }
+
+  /* logs */
+  .logs-deck { gap: 8px; padding-bottom: 8px; overflow: hidden; }
+  .logs-top { flex-direction: column; align-items: stretch; gap: 8px; }
+  .logs-meter { width: 100%; gap: 6px; }
+  .logs-meter .log-search { flex: 1 1 100%; min-width: 0; width: 100%; order: -1; }
+  .logs-meter .log-level-filter { flex: 1 1 96px; max-width: none; min-width: 0; width: auto; }
+  .log-switch { min-height: 44px; gap: 4px; white-space: nowrap; }
+  .logs-top .action-pack { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); width: 100%; gap: 6px; }
+  .logs-top .action-pack > .btn, .logs-top .action-pack > .primary-action { width: 100%; min-height: 44px; padding: 0 4px; justify-content: center; font-size: 12.5px; }
+  .log-page-jump { grid-column: span 2; width: 100%; min-width: 0; gap: 4px; }
+  .log-page-jump .log-page-input { flex: 1 1 44px; width: auto; min-width: 0; padding: 6px 2px; }
+  .log-page-jump .btn { padding: 0 8px; }
+  .log-console-wrap { min-height: 0; }
+  .log-console { -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
+  .log-line { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 8px; padding: 7px 10px; border-bottom: 1px solid var(--line-soft); }
+  .log-line .log-time { grid-column: 1; grid-row: 1; white-space: nowrap; }
+  .log-line .log-badge { grid-column: 2; grid-row: 1; justify-self: start; width: auto; margin: 0; padding: 0 6px; }
+  .log-line .log-msg { grid-column: 1 / -1; grid-row: 2; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.55; }
+  .log-line > .log-msg:only-child { grid-column: 1 / -1; grid-row: 1; }
+  .log-empty { padding: 24px 12px; }
+
+  /* full-screen sheets */
+  .sheet-layer { padding: 0 !important; align-items: stretch !important; }
+  .sheet {
+    width: 100%; max-width: none !important; max-height: none !important;
+    height: 100vh; height: 100dvh; border: 0; border-radius: 0;
+    overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
+    display: flex; flex-direction: column;
+  }
+  .sheet > .sheet-head {
+    position: sticky; top: 0; z-index: 5; flex: none;
+    padding: calc(10px + env(safe-area-inset-top)) 16px 10px; min-height: 56px;
+    background: var(--surface); border-bottom: 1px solid var(--line);
+  }
+  .sheet-head h2 { font-size: 17px; }
+  .sheet-head p { font-size: 12px; line-height: 1.5; margin-top: 2px; }
+  .sheet-close { min-width: 44px; width: 44px; height: 44px; padding: 0; justify-content: center; font-size: 24px; flex: none; }
+  .sheet > .form-actions, .sheet .form-actions {
+    position: sticky; bottom: 0; z-index: 5; flex: none;
+    padding: 10px 16px calc(10px + env(safe-area-inset-bottom));
+    background: var(--surface); border-top: 1px solid var(--line);
+    flex-wrap: wrap; gap: 8px;
+  }
+  .sheet > .form-actions .btn, .sheet > .form-actions .primary-action,
+  .sheet .form-actions .btn, .sheet .form-actions .primary-action { flex: 1 1 0; min-width: 0; justify-content: center; min-height: 46px; padding: 0 10px; }
+  .form-grid { padding: 10px 16px 16px; gap: 12px; flex: none; }
+  .form-group > label { font-size: 13px; }
+  .form-section { margin-top: 4px; }
+  .form-spaced { padding: 12px 16px 0; margin: 0; }
+  .form-section.form-spaced { padding-left: 16px; padding-right: 16px; }
+  .form-grid .form-section { padding-left: 0; padding-right: 0; }
+  .section-grid { gap: 10px; }
+  .identity-policy { gap: 10px; }
+  .report-preview { max-height: 240px; }
+  .sync-target-row { grid-template-columns: 24px minmax(0, 1fr) auto; gap: 6px; padding: 10px 12px; }
+  .sync-target-row .btn { min-width: 40px; padding: 0 8px; }
+  .sync-target-form { padding: 10px 16px 0; }
+  .sync-target-form-actions { flex-wrap: wrap; }
+  .sync-target-form-actions .btn { flex: 1 1 auto; justify-content: center; }
+  .sheet > .form-section { padding-left: 16px; padding-right: 16px; }
+  .sheet > .sync-options { padding: 12px 16px; }
+  .sheet > .sync-results { padding: 0 16px 12px; }
+  .sync-target-list .traffic-stage-empty { padding: 12px 16px; line-height: 1.6; }
+  .sync-results .form-section { padding-left: 0; padding-right: 0; }
+  .sync-result, .sync-result-list { overflow-wrap: anywhere; }
+  input[type=file] { width: 100%; max-width: 100%; font-size: 13px; }
+  .tg-row { flex-direction: column; gap: 12px; }
+  .tg-report-setting { flex-direction: column; align-items: stretch; gap: 8px; }
+  .tg-report-setting > label { width: 100%; }
+  .tg-report-setting .input-with-action { width: 100%; }
+  .tg-chat-item { min-height: 44px; padding: 10px; font-size: 13px; }
+  .tg-chat-empty { padding: 12px 10px; }
+  .ka-toolbar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; align-items: center; }
+  .ka-toolbar .btn { width: 100%; justify-content: center; }
+  .ka-toolbar .ka-summary-days { justify-content: center; width: 100%; min-height: 44px; }
+  .ka-toolbar .ka-check-status { grid-column: 1 / -1; min-width: 0; }
+  .ka-rule .ka-actions .btn { min-height: 44px; }
+  .input-with-action { gap: 6px; flex-wrap: wrap; }
+  .input-with-action input { flex: 1 1 120px; }
+  .input-with-action .btn { flex: 1 1 auto; min-height: 44px; padding: 0 10px; }
+  .twofactor-body { flex-direction: column; align-items: stretch; gap: 12px; }
+  .twofactor-body [id*="QRCode"], .twofactor-body img { margin-left: auto; margin-right: auto; }
+  .twofactor-qr { display: block; margin: 16px auto 0; max-width: 180px; }
+  .sheet .twofactor-note { padding: 10px 16px; line-height: 1.6; }
+  .manual-secret { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+  .manual-secret code { flex: 1 1 170px; min-width: 0; padding: 8px 10px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); background: var(--surface-2, #faf9f7); font-family: var(--mono); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; word-break: break-all; }
+  .manual-secret .copy-button { flex: none; min-height: 44px; padding: 0 10px; }
+  .config-code-sample, pre { max-width: 100%; overflow-x: auto; }
+
+  /* config: horizontal sticky category tabs + independently scrolling panel */
+  .config-sheet { overflow: hidden; height: 100vh; height: 100dvh; }
+  .config-shell { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; overflow: hidden; }
+  .config-map { flex: none; padding: 0; border-bottom: 1px solid var(--line); background: var(--surface); }
+  .config-map-head { display: none; }
+  .config-nav { display: flex; flex-direction: row; flex-wrap: nowrap; gap: 4px; overflow-x: auto; padding: 6px 12px; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+  .config-nav::-webkit-scrollbar { display: none; }
+  .config-nav-button { flex: none; flex-direction: row; align-items: center; justify-content: center; min-height: 44px; padding: 8px 12px; border: 0; border-bottom: 2px solid transparent; border-radius: 4px; white-space: nowrap; font-size: 13px; }
+  .config-nav-button span { display: none; }
+  .config-nav-button.active { border-left-color: transparent; border-bottom-color: var(--accent); background: var(--accent-soft); }
+  .config-panel { flex: 1 1 0; min-height: 0; max-height: none; overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; padding: 8px 16px calc(24px + env(safe-area-inset-bottom)); }
+  .config-sheet > .form-actions { position: sticky; bottom: 0; flex: none; }
+
+  #toastRoot { right: 12px; left: 12px; bottom: calc(74px + env(safe-area-inset-bottom)); align-items: center; }
+  #toastRoot .toast { max-width: 100%; text-align: center; }
+  body.modal-open { overflow: hidden; }
+}
+
+@media (max-width: 480px) {
+  .deck { padding: 10px 12px 16px; }
+  .ops-head { padding: 0 10px; }
+  .title-plate h1 { font-size: 15px; }
+  .status-cell { padding: 0 7px; }
+  .stats-mobile-sort .btn { min-width: 78px; }
+  .node-table .row-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .node-table td.cell-direct, .node-table td.cell-keepalive { grid-column: 1 / -1; border-right: 0; padding-left: 0; padding-right: 0; }
+  .data-table tbody tr > td::before { flex-basis: 58px; }
+  .login-box { padding: 24px 18px; }
+  #loginWrap { padding: 24px 14px; }
+}
+
+@media (max-width: 900px) and (max-height: 500px) {
+  .logs-deck { overflow-y: auto; }
+  .log-console-wrap { flex: 0 0 190px; height: 190px; min-height: 190px; }
+}
+@media (max-width: 360px) {
+  .status-cell { padding: 0 5px; }
+  .title-plate h1 { font-size: 14px; }
+}
+
+@media (max-height: 500px) and (orientation: landscape) {
+  .twofactor-body { flex-direction: row; align-items: center; }
+}
 </style>
 </head>
 <body>
@@ -1391,6 +1716,20 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
               <option value="7" selected>近 7 天</option>
               <option value="30">近 30 天</option>
             </select>
+            <div class="stats-mobile-sort">
+              <select id="statsSortSelect" aria-label="统计排序字段" onchange="setStatsSortKeyFromMobile(this.value)">
+                <option value="lastActivityAt">最近活动</option>
+                <option value="day">日期</option>
+                <option value="node">Emby 节点</option>
+                <option value="client">客户端</option>
+                <option value="plays">播放次数</option>
+                <option value="sessions">会话数</option>
+                <option value="playbackMillis">播放时长</option>
+                <option value="inboundBytes">入站流量</option>
+                <option value="outboundBytes">出站流量</option>
+              </select>
+              <button type="button" class="btn" id="statsSortDir" onclick="toggleStatsSortDirection()" aria-label="切换排序方向">↓ 降序</button>
+            </div>
             <div class="action-pack">
               <button class="primary-action" onclick="loadStats()">刷新</button>
             </div>
@@ -2208,6 +2547,30 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
   </div>
 </div>
 
+<nav class="mobile-nav" id="mobileNav" aria-label="移动端主导航">
+  <div class="mobile-nav-inner">
+    <button type="button" class="mobile-nav-button active" data-nav="nodes" onclick="switchTab('nodes')" aria-label="节点">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01"/></svg>
+      <span>节点</span>
+    </button>
+    <button type="button" class="mobile-nav-button" data-nav="stats" onclick="switchTab('stats')" aria-label="统计">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
+      <span>统计</span>
+    </button>
+    <button type="button" class="mobile-nav-button" data-nav="rules" onclick="switchTab('rules')" aria-label="规则">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11"/><path d="M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2"/></svg>
+      <span>规则</span>
+    </button>
+    <button type="button" class="mobile-nav-button" data-nav="config" onclick="openConfigModal()" aria-label="设置">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06-2.83 2.83-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.04 1.56V21h-4v-.08A1.7 1.7 0 0 0 8.96 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.04H3v-4h.04A1.7 1.7 0 0 0 4.6 8.96a1.7 1.7 0 0 0-.34-1.87l-.06-.06L7.03 4.2l.06.06A1.7 1.7 0 0 0 8.96 4.6 1.7 1.7 0 0 0 10 3.04V3h4v.04a1.7 1.7 0 0 0 1.04 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06 2.83 2.83-.06.06a1.7 1.7 0 0 0-.34 1.87A1.7 1.7 0 0 0 20.96 10H21v4h-.04A1.7 1.7 0 0 0 19.4 15z"/></svg>
+      <span>设置</span>
+    </button>
+    <button type="button" class="mobile-nav-button" data-nav="logs" onclick="switchTab('logs')" aria-label="日志">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3h14a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M7 8h10M7 12h10M7 16h6"/></svg>
+      <span>日志</span>
+    </button>
+  </div>
+</nav>
 <div id="toastRoot"></div>
 
 <script>
@@ -2420,6 +2783,9 @@ function showLogin(message = '') {
   abortActiveLogLoad();
   resetProtectedUI();
   document.getElementById('app').style.display = 'none';
+  const mobileNav = document.getElementById('mobileNav');
+  if (mobileNav) mobileNav.hidden = true;
+  document.body?.classList.remove('modal-open');
   document.getElementById('loginWrap').style.display = 'grid';
   document.getElementById('totpLoginWrap').hidden = true;
   document.getElementById('totpInput').value = '';
@@ -2431,6 +2797,7 @@ function showLogin(message = '') {
 
 function resetProtectedUI() {
   document.querySelectorAll('.sheet-layer').forEach(layer => { layer.style.display = 'none'; });
+  document.body?.classList.remove('modal-open');
   editingNode = null;
   allNodes = [];
   savedNodeOrder = '';
@@ -2477,6 +2844,8 @@ function authErrorMessage(error) {
 function initApp() {
   document.getElementById('loginWrap').style.display = 'none';
   document.getElementById('app').style.display = 'block';
+  const mobileNav = document.getElementById('mobileNav');
+  if (mobileNav) mobileNav.hidden = false;
   const nodeBtn = document.querySelector('.rail-button');
   if (nodeBtn) switchTab('nodes', nodeBtn);
   loadNodes();
@@ -2575,11 +2944,24 @@ async function refreshAuthStatus(showToast = false) {
   return true;
 }
 
+function syncMobileNav(activeKey) {
+  const key = activeKey || currentTab;
+  document.querySelectorAll('.mobile-nav-button').forEach(button => {
+    const active = button.dataset.nav === key;
+    button.classList.toggle('active', active);
+    if (active) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  });
+}
+
 function switchTab(name, btn) {
   currentTab = name;
   document.getElementById('app')?.classList.toggle('logs-active', name === 'logs');
   document.querySelectorAll('.rail-button').forEach(t => t.classList.remove('active'));
   if (btn) btn.classList.add('active');
+  const railButton = document.getElementById('nav' + name.charAt(0).toUpperCase() + name.slice(1));
+  if (railButton) railButton.classList.add('active');
+  syncMobileNav(name);
   const tabs = { nodes: 'tabNodes', stats: 'tabStats', rules: 'tabRules', logs: 'tabLogs' };
   for (const [key, id] of Object.entries(tabs)) {
     const el = document.getElementById(id);
@@ -2712,7 +3094,7 @@ function renderHeadStatus() {
   const el = document.getElementById('headStatus');
   if (!el) return;
   el.innerHTML = statusCells([
-    [allNodes.length, 'Emby 节点'],
+    [allNodes.length, '节点'],
     [selectedNodes.size, '选中'],
   ]);
 }
@@ -2816,21 +3198,26 @@ function nodeCard(n) {
   const checkClass = check ? ' ' + check.type : '';
   const checkTitle = check ? check.text : '检测延时';
   const eyeIcon = showProxy ? EYE_ICONS.open : EYE_ICONS.closed;
-  return `<tr class="route-row${sel ? ' selected' : ''}${focused ? ' focused' : ''}" id="row-${n.name}" onclick="focusNodeCard(event,'${n.name}')" ondragover="onNodeDragOver(event,'${n.name}')" ondragenter="onNodeDragEnter(event,'${n.name}')" ondrop="onNodeDrop(event,'${n.name}')">
-    <td>
+  const nodeIndex = allNodes.findIndex(item => item.name === n.name);
+  const reorderVisible = getFilteredNodes().length === allNodes.length;
+  const sameGroup = (other) => other && !!other.fav === !!n.fav;
+  const canMoveUp = reorderVisible && nodeIndex > 0 && sameGroup(allNodes[nodeIndex - 1]);
+  const canMoveDown = reorderVisible && nodeIndex >= 0 && nodeIndex < allNodes.length - 1 && sameGroup(allNodes[nodeIndex + 1]);
+  return `<tr class="route-row${sel ? ' selected' : ''}${focused ? ' focused' : ''}" id="row-${n.name}" data-node="${attr(n.name)}" onclick="focusNodeCard(event,'${n.name}')" ondragover="onNodeDragOver(event,'${n.name}')" ondragenter="onNodeDragEnter(event,'${n.name}')" ondrop="onNodeDrop(event,'${n.name}')">
+    <td class="cell-tools">
       <div class="route-tools">
         <span class="drag-handle" draggable="true" ondragstart="onNodeDragStart(event,'${n.name}')" ondragend="onNodeDragEnd()" title="拖动排序">⋮⋮</span>
-        <input type="checkbox" class="row-check" ${sel ? 'checked' : ''} onchange="toggleSelect('${n.name}',this.checked)"/>
+        <input type="checkbox" class="row-check" aria-label="选择 ${attr(n.displayName || n.name)}" ${sel ? 'checked' : ''} onchange="toggleSelect('${n.name}',this.checked)"/>
         <button class="fav-star ${n.fav ? 'on' : ''}" onclick="toggleFav('${n.name}')" title="收藏" aria-label="收藏">★</button>
       </div>
     </td>
-    <td>
+    <td class="cell-identity" data-label="节点">
       <div class="identity">
         <strong>${esc(n.displayName || n.name)}</strong>
         <small>${esc(n.name)}${n.tag ? ' · ' + esc(n.tag) : ''}</small>
       </div>
     </td>
-    <td>
+    <td class="cell-proxy" data-label="访问地址">
       <div class="proxy-line">
         <div class="mono${showProxy ? '' : ' is-hidden'}">
           <span class="proxy-text">${showProxy ? esc(proxyUrl) : HIDDEN_PROXY_TEXT}</span>
@@ -2839,7 +3226,7 @@ function nodeCard(n) {
         <button class="copy-button" data-copy="${attr(proxyUrl)}" onclick="copyText(this.dataset.copy)">复制</button>
       </div>
     </td>
-    <td>
+    <td class="cell-strategy" data-label="策略">
       <div class="chip-pack">
         <span class="chip blue">${targets.length} 上游</span>
         ${n.secret ? '<span class="chip warn">密钥</span>' : '<span class="chip">公开</span>'}
@@ -2847,17 +3234,42 @@ function nodeCard(n) {
         <span class="chip">${n.impersonate === false ? '透传' : esc(identityLabel)}</span>
       </div>
     </td>
-    <td>${directPlayBadge(n)}</td>
-    <td>${keepaliveCell(n)}</td>
-    <td class="cell-right"><button class="btn btn-sm row-action check-action${checkClass}" title="${attr(checkTitle)}" onclick="checkNodeStatus('${n.name}')">${esc(checkText)}</button></td>
-    <td>
+    <td class="cell-direct" data-label="直链">${directPlayBadge(n)}</td>
+    <td class="cell-keepalive" data-label="保号">${keepaliveCell(n)}</td>
+    <td class="cell-latency" data-label="延迟"><button class="btn btn-sm row-action check-action${checkClass}" title="${attr(checkTitle)}" onclick="checkNodeStatus('${n.name}')">${esc(checkText)}</button></td>
+    <td class="cell-actions" data-label="操作">
       <div class="row-actions">
+        <span class="mobile-order-actions">
+          <button class="btn btn-sm row-action" data-node="${attr(n.name)}" onclick="moveNodeByButton(this,-1)" aria-label="上移节点" ${canMoveUp ? '' : 'disabled'}>↑ 上移</button>
+          <button class="btn btn-sm row-action" data-node="${attr(n.name)}" onclick="moveNodeByButton(this,1)" aria-label="下移节点" ${canMoveDown ? '' : 'disabled'}>↓ 下移</button>
+        </span>
         <button class="btn btn-sm row-action" onclick="openEditModal('${n.name}')">编辑</button>
         ${n.renewDays ? `<button class="btn btn-sm row-action" data-name="${attr(n.name)}" data-display="${attr(n.displayName || n.name)}" data-renew="${Number(n.renewDays || 0)}" data-remind="${Number(n.remindBeforeDays || 0)}" data-at="${attr(n.keepaliveAt || '00:00')}" onclick="testKeepaliveFromButton(this)">提醒</button>` : ''}
         <button class="btn btn-sm row-action danger" onclick="deleteNode('${n.name}')">删除</button>
       </div>
     </td>
   </tr>`;
+}
+
+function moveNodeByButton(button, direction) {
+  const name = button?.dataset?.node || '';
+  const index = allNodes.findIndex(node => node.name === name);
+  if (index < 0) return;
+  if (getFilteredNodes().length !== allNodes.length) {
+    toast('请先清空搜索与标签筛选，再调整顺序', 'info');
+    return;
+  }
+  const targetIndex = index + (direction < 0 ? -1 : 1);
+  const current = allNodes[index];
+  const target = allNodes[targetIndex];
+  if (!target || !!target.fav !== !!current.fav) {
+    toast(direction < 0 ? '已经是同组第一个节点' : '已经是同组最后一个节点', 'info');
+    return;
+  }
+  allNodes[index] = target;
+  allNodes[targetIndex] = current;
+  filterNodes();
+  toast('排序已调整，点击保存排序生效', 'info');
 }
 
 function onNodeDragStart(event, name) {
@@ -2978,12 +3390,19 @@ function closeNodeModal() {
   editingNode = null;
 }
 
+function updateModalScrollLock() {
+  const open = Array.from(document.querySelectorAll('.sheet-layer')).some(layer => layer.style.display !== 'none');
+  document.body?.classList.toggle('modal-open', open);
+}
+
 function showModal(id) {
   document.getElementById(id).style.display = 'flex';
+  updateModalScrollLock();
 }
 
 function hideModal(id) {
   document.getElementById(id).style.display = 'none';
+  updateModalScrollLock();
 }
 
 function clearNodeForm() {
@@ -3660,6 +4079,7 @@ async function openConfigModal() {
   syncSocketBufferChips();
   if (typeof renderSocketRuntime === 'function') renderSocketRuntime(r.runtime);
   showModal('configModal');
+  syncMobileNav('config');
   const scroller = configScroller();
   if (scroller) scroller.scrollTop = 0;
   document.querySelectorAll('#configForm .config-nav-button').forEach((btn, index) => {
@@ -3721,6 +4141,7 @@ function renderSocketRuntime(rt) {
 function closeConfigModal() {
   stopConfigScrollSpy();
   hideModal('configModal');
+  syncMobileNav(currentTab);
 }
 
 function configPanelEl() {
@@ -3841,6 +4262,11 @@ function scrollConfigGroup(id, btn) {
   if (btn) {
     btn.classList.add('active');
     btn.setAttribute('aria-current', 'true');
+    const nav = btn.parentElement;
+    if (nav && nav.scrollWidth > nav.clientWidth + 4) {
+      const left = nav.scrollLeft + btn.getBoundingClientRect().left - nav.getBoundingClientRect().left - (nav.clientWidth - btn.offsetWidth) / 2;
+      nav.scrollTo({ left: Math.max(0, left), behavior: 'smooth' });
+    }
   }
   const scroller = configScroller();
   if (scroller && typeof scroller.scrollTo === 'function') {
@@ -4275,12 +4701,35 @@ function setStatsSort(key) {
   renderStatsTable();
 }
 
+function setStatsSortKeyFromMobile(key) {
+  const defaultDirection = STATS_SORT_DEFAULT_DIRECTIONS[key];
+  if (!defaultDirection) return;
+  statsSortKey = key;
+  statsSortDirection = defaultDirection;
+  renderStatsTable();
+}
+
+function toggleStatsSortDirection() {
+  statsSortDirection = statsSortDirection === 'asc' ? 'desc' : 'asc';
+  renderStatsTable();
+}
+
+function syncStatsMobileSort() {
+  const select = document.getElementById('statsSortSelect');
+  if (select && select.value !== statsSortKey) select.value = statsSortKey;
+  const button = document.getElementById('statsSortDir');
+  if (!button) return;
+  const ascending = statsSortDirection === 'asc';
+  button.textContent = ascending ? '↑ 升序' : '↓ 降序';
+  button.setAttribute('aria-label', ascending ? '切换为降序' : '切换为升序');
+}
+
 function renderStatsTable() {
   const stats = sortedStatsRows();
   const tbody = document.getElementById('statsBody');
   tbody.innerHTML = stats.length ? stats.map(s => `
-    <tr><td>${esc(s.day)}</td><td>${esc(formatStatsActivity(s))}</td><td>${esc(s.node)}</td><td>${esc(s.client)}</td><td>${s.plays}</td><td>${s.sessions}</td><td>${formatPlaybackDuration(statsPlaybackMillis(s))}</td><td>${formatBytes(trafficInboundBytes(s))}</td><td>${formatBytes(trafficOutboundBytes(s))}</td></tr>
-  `).join('') : '<tr><td class="table-empty" colspan="9">暂无数据</td></tr>';
+    <tr><td data-label="日期">${esc(s.day)}</td><td data-label="最近活动">${esc(formatStatsActivity(s))}</td><td data-label="Emby 节点">${esc(s.node)}</td><td data-label="客户端">${esc(s.client)}</td><td data-label="播放次数">${s.plays}</td><td data-label="会话数">${s.sessions}</td><td data-label="播放时长">${formatPlaybackDuration(statsPlaybackMillis(s))}</td><td data-label="入站流量">${formatBytes(trafficInboundBytes(s))}</td><td data-label="出站流量">${formatBytes(trafficOutboundBytes(s))}</td></tr>
+  `).join('') : '<tr class="table-empty-row"><td class="table-empty" colspan="9">暂无数据</td></tr>';
   updateStatsSortHeaders();
 }
 
@@ -4323,6 +4772,7 @@ function updateStatsSortHeaders() {
     const indicator = th.querySelector('.stats-sort-indicator');
     if (indicator) indicator.textContent = active ? (statsSortDirection === 'asc' ? '▲' : '▼') : '';
   });
+  syncStatsMobileSort();
 }
 
 function formatStatsActivity(stat) {
@@ -5787,15 +6237,15 @@ function renderRulesPage() {
     rules.forEach(rule => {
       const kind = normalizeKeepaliveKind(rule.kind);
       rows.push(`<tr>
-        <td><div class="identity"><strong>${esc(n.displayName || n.name)}</strong><small>${esc(n.name)}</small></div></td>
-        <td class="mono">${esc(rule.id || '')}</td>
-        <td>${KEEPALIVE_KIND_META[kind].label}</td>
-        <td>${rule.enabled !== false ? '启用' : '<span class="badge dp-off">停用</span>'}</td>
-        <td class="cell-right">${esc(keepaliveIntervalLabel(rule))}</td>
-        <td class="mono">${esc(keepaliveWindowLabel(rule))}</td>
-        <td class="ka-param" title="${attr(keepaliveRuleSummary(rule))}">${esc(keepaliveRuleSummary(rule))}</td>
-        <td>${keepaliveStateHtml(n.name, rule.id)}</td>
-        <td class="cell-right">
+        <td data-label="节点"><div class="identity"><strong>${esc(n.displayName || n.name)}</strong><small>${esc(n.name)}</small></div></td>
+        <td class="mono" data-label="规则">${esc(rule.id || '')}</td>
+        <td data-label="类型">${KEEPALIVE_KIND_META[kind].label}</td>
+        <td data-label="启用">${rule.enabled !== false ? '启用' : '<span class="badge dp-off">停用</span>'}</td>
+        <td class="cell-right" data-label="间隔">${esc(keepaliveIntervalLabel(rule))}</td>
+        <td class="mono" data-label="执行时段">${esc(keepaliveWindowLabel(rule))}</td>
+        <td class="ka-param" data-label="参数" title="${attr(keepaliveRuleSummary(rule))}">${esc(keepaliveRuleSummary(rule))}</td>
+        <td data-label="上次执行">${keepaliveStateHtml(n.name, rule.id)}</td>
+        <td class="cell-right" data-label="操作">
           <div class="row-actions">
             <button class="btn btn-sm" data-node="${attr(n.name)}" data-rule="${attr(rule.id || '')}" title="忽略间隔与时段，立刻按这条规则跑一次" onclick="runKeepaliveFromButton(this)">立即执行</button>
             <button class="btn btn-sm row-action" onclick="openEditModal('${n.name}')">编辑</button>
