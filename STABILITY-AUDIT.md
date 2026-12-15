@@ -88,7 +88,7 @@ TestSplicePumpMovesBytes / ReportsReadIdle PASS
 
 | 关注点 | 结论 |
 | --- | --- |
-| 上游连接复用 | 7 个独立 `http.Client` 各带自己的 transport；`MaxIdleConns 256` / `PerHost 64` / `IdleConnTimeout 90s`，请求期不新建 transport |
+| 上游连接复用 | 按用途复用 transport：普通 API / 跟随重定向 / 图片三类客户端共享一套标准 transport，播放动作、播放流、原始直连、直链播放各自独立；空闲上限按内存预算（低内存档 PerHost 8、常规档 PerHost 64）/ `IdleConnTimeout 90s`，请求期不新建 transport，所有上游 transport 启用 TLS session cache（LRU 64） |
 | 内存是否泄漏 | `ttlMap` 有硬上限 `maxTTLMapSize = 100_000` + 每 60s 清理（`internal/scheduler`），压测后 `HeapAlloc` 回落到 85 MiB 量级 |
 | 配置读放大 | `store.GetSystemConfig` 有 TTL 缓存，不在每请求打 DB |
 | 客户端中断 | 240 次 abort 后 goroutine 从 7 收敛，`reserved=0/201326592`（缓冲全部归还） |
@@ -267,3 +267,39 @@ event=socketBufferTuned requested=4194304 clamped=true effective=212992
 - 登录/登出各多一次 SQLite 写（单连接、单行 upsert），毫秒级，不在请求热路径。
 - 常驻内存不变或更省：历史索引本来就是常驻的，现在只是内容也进了磁盘；预分配数组
   仍是 104 B/条（低内存档 2500 条 ≈ 260 KB，常规档 40000 条 ≈ 4.2 MB）。
+
+---
+
+## 十、代理性能优化（2026-12-15）：小响应缓冲自适应、连接池共享、TLS 会话恢复
+
+### 10.1 改动
+
+| 文件 | 改动 | 目的 |
+| --- | --- | --- |
+| `internal/proxy/copy.go` | 新增 `capGeometryToHint` / `acquireStreamGeometryFor` / `copyStreamPipelinedHint`；已知响应长度时把 1 MiB × 3 流水线按长度收缩，最小 64 KiB × 1；≤64 KiB 走 `copyStreamDirect` | 小 Range、图片、JSON API 不再按 3 MiB 计费，低配机多并发时省内存且减少 goroutine |
+| `internal/proxy/handler.go` | `copyResponseBody` 把 `res.ContentLength` 作为 hint 传入；删除不再使用的 `bodyCopyBufferPool`；`bodyCopyWriter.Write` 合并 `time.Now()`；标准请求（noRedirect / defaultFollow / imageFollow）共享一套 `standardTransport`；`newProxyTransport` 配置 `tls.Config{ClientSessionCache: tls.NewLRUClientSessionCache(64)}` | 减少热路径分配与缓冲占用；普通 API 预热连接可被图片等复用（3 个空闲池变 1 个）；跨洋断连重连免完整 TLS 握手；播放池保持独立，不互相挤占 |
+| `internal/proxy/resume.go` | 断点续传每段改用 `copyStreamPipelinedHint(..., remaining)`，删除每响应额外的 1 MiB staging buf | 续传小段不再多占 1 MiB |
+| `internal/proxy/response_test.go` | 既有缓冲尺寸测试改为直接调用 `copyStreamPipelined`，删除 `copyStreamResumeChunk` 包装 | 保持既有缓冲尺寸测试并少一层无用中转 |
+| `internal/proxy/copy_geometry_test.go` | 新增 geometry 收缩与直拷路径测试 | 回归护栏 |
+| `internal/proxy/transport_sharing_test.go` | 新标准连接池共享、播放池隔离、TLS session cache 测试 | 回归护栏 |
+
+### 10.2 语义与边界
+
+- hint 仅用于**估算缓冲大小**，不截断响应；即使上游 Content-Length 与实际略有不符，拷贝仍以 EOF 为准。
+- `hint <= 0`（chunked / 未知长度）仍走原流水线，取当前内存预算允许的档位（常规/低负载下为 1 MiB × 3），影片大流吞吐路径不变。
+- 播放流与 probe 仍共享同一 transport；播放动作、原始直连各自独立（保持流隔离与直链隔离语义）。
+- 标准 transport 共享只合并 socket 池，不合并重定向策略：`noRedirect` 不跟随、`defaultFollow`/`imageFollow` 跟随，`CheckRedirect` 仍按客户端各自生效。
+
+### 10.3 验证
+
+```bash
+go vet ./...
+go build ./...
+go test ./...                      # 全部包通过
+go test ./internal/proxy -run 'Geometry|BodyCopy|Transport|TLS' -count=1 -v
+```
+
+### 10.4 未改动
+
+- 线上服务器、宿主机内核参数、容器配置与运行中的镜像均未改；本次只是本地代码与文档改动，发布/部署需另行走 release 流程。
+- 未改动路由、配置项、数据库结构与客户端协议。

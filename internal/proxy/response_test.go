@@ -445,9 +445,7 @@ func TestBodyCopyUsesSharedBufferSize(t *testing.T) {
 			name:       "resume chunk copy",
 			wantBuffer: streamBufferSize,
 			copy: func(body *bodyCopyBufferRecorder) error {
-				buf := getBodyCopyBuffer()
-				defer putBodyCopyBuffer(buf)
-				_, readErr, writeErr := copyStreamResumeChunk(&bodyCopyWriter{writer: io.Discard}, &bodyCopyReader{reader: body}, buf)
+				_, readErr, writeErr := copyStreamPipelined(&bodyCopyWriter{writer: io.Discard}, &bodyCopyReader{reader: body})
 				if writeErr != nil {
 					return writeErr
 				}
@@ -470,8 +468,8 @@ func TestBodyCopyUsesSharedBufferSize(t *testing.T) {
 			}
 		})
 	}
-	// Every media path copies through a buffer at least this large: a smaller
-	// chunk costs more wakeups than the bytes it saves.
+	// The maximum/default media chunk stays at 1 MiB with multi-chunk
+	// read-ahead; smaller known-length responses may shrink at runtime.
 	if bodyCopyBufferSize < 1024*1024 {
 		t.Fatalf("bodyCopyBufferSize = %d, want >= 1MiB", bodyCopyBufferSize)
 	}

@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -40,6 +41,7 @@ type Handler struct {
 	imageLimiter              *imageRequestLimiter
 	imageCacheMu              sync.Mutex
 	imageCache                *imageDiskCache
+	hotCache                  *hotCache
 	activeMu                  sync.Mutex
 	activeTarget              map[string]string
 	noRedirectClient          *http.Client
@@ -126,10 +128,12 @@ type parsedRoute struct {
 const (
 	rawHostLookupTimeout = 3 * time.Second
 	playbackStateTimeout = time.Second
-	// bodyCopyBufferSize is the single buffer geometry for every copy path. The
-	// pipelined stream copy owns the same size so a chunk means the same thing
-	// everywhere; measured on loopback, 1 MiB per chunk with three in flight is
-	// what lifted a single stream from 0.42 to ~2.0 GiB/s.
+	// bodyCopyBufferSize is the maximum/default chunk size shared by the media
+	// paths (splice uses it as its drain window). Pipelined copies size their
+	// geometry to the response length at runtime: small known-length bodies
+	// shrink down to 64 KiB, while unknown-length and large streams keep the
+	// 1 MiB x 3 maximum — measured on loopback, that geometry lifted a single
+	// stream from 0.42 to ~2.0 GiB/s.
 	bodyCopyBufferSize = streamBufferSize
 )
 
@@ -165,12 +169,6 @@ func upstreamIdleTimeoutDefault() time.Duration {
 		return maxValue
 	}
 	return d
-}
-
-var bodyCopyBufferPool = sync.Pool{
-	New: func() any {
-		return make([]byte, bodyCopyBufferSize)
-	},
 }
 
 // debugCopyProfile enables per-request read/write blocking accounting so the
@@ -215,6 +213,11 @@ func New(cfg config.Config, store *storage.Store, ids *identity.Manager, log *lo
 	}
 	playbackActionTransport := newProxyTransport(false)
 	playbackStreamTransport := newProxyTransport(false)
+	// The redirect policies differ per API family, but the underlying sockets do
+	// not: sharing one standard transport lets an API call warm the connection
+	// that the next image/API request reuses, and collapses three idle pools
+	// into one on small boxes.
+	standardTransport := newProxyTransport(false)
 	return &Handler{
 		cfg:                       cfg,
 		store:                     store,
@@ -225,13 +228,14 @@ func New(cfg config.Config, store *storage.Store, ids *identity.Manager, log *lo
 		playbackDedup:             newTTLMap(),
 		imageLimiter:              imageLimiter,
 		imageCache:                newImageCacheFromSystemConfig(cfg, defaults),
+		hotCache:                  newHotCache(),
 		activeTarget:              map[string]string{},
-		noRedirectClient:          newProxyHTTPClient(false),
-		defaultFollowClient:       newProxyHTTPClient(true),
+		noRedirectClient:          newProxyHTTPClientWithTransport(false, standardTransport),
+		defaultFollowClient:       newProxyHTTPClientWithTransport(true, standardTransport),
 		playbackActionClient:      newProxyHTTPClientWithTransport(true, playbackActionTransport),
 		playbackStreamClient:      newProxyHTTPClientWithTransport(true, playbackStreamTransport),
 		playbackStreamProbeClient: newProxyHTTPClientWithTransport(false, playbackStreamTransport),
-		imageFollowClient:         newProxyHTTPClient(true),
+		imageFollowClient:         newProxyHTTPClientWithTransport(true, standardTransport),
 		rawDirectClient:           newRawHTTPClient(),
 		rawLinkKey:                newRawLinkKey(cfg.AdminToken),
 	}
@@ -294,9 +298,11 @@ func newProxyTransport(protectRaw bool) *http.Transport {
 	budget := memlimit.Current()
 	// Idle upstream connections are cheap in CPU and expensive in memory: each
 	// one pins a read buffer, a write buffer and a pair of kernel socket
-	// buffers. Seven transports times 64 idle connections per host is a lot of
-	// pinned memory on a 1 GiB box, so the pool scales with the budget while
-	// still keeping enough warm connections for a burst of channel zapping.
+	// buffers. Every transport still keeps its own idle pool (plain API/image
+	// share the standard one, playback and raw direct stay separate), so the
+	// per-host cap scales with the memory budget instead of using a fixed
+	// large-machine value, while keeping enough warm connections for a burst
+	// of channel zapping.
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           dialWithIdleTimeout(dialer, proxyConnIdleTimeout),
@@ -311,6 +317,12 @@ func newProxyTransport(protectRaw bool) *http.Transport {
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: UpstreamTargetAttemptTimeout,
 		ExpectContinueTimeout: 5 * time.Second,
+		// Go's client keeps no TLS sessions unless told to. Upstream links sit
+		// across the ocean, so every reconnect after an idle timeout or a
+		// dropped socket otherwise pays a full certificate handshake again.
+		// A shared LRU cache resumes those sessions (TLS 1.3 PSK / 1.2
+		// tickets) and saves both RTTs and RSA/ECDSA work on the proxy box.
+		TLSClientConfig: &tls.Config{ClientSessionCache: tls.NewLRUClientSessionCache(64)},
 	}
 	if protectRaw {
 		transport.Proxy = nil
@@ -479,6 +491,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) CleanupTTLMaps() {
+	h.hotCache.cleanup(time.Now())
 	h.lineBan.Cleanup()
 	h.progressThrottle.Cleanup()
 	h.playbackDedup.Cleanup()
@@ -936,6 +949,10 @@ func (h *Handler) sendResponse(w http.ResponseWriter, r *http.Request, res *http
 	if canResume {
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", resumePlan.responseLength()))
 	}
+	if isPlaybackBody(r, res) {
+		// Ask a fronting nginx to forward chunks instead of buffering them.
+		w.Header().Set("X-Accel-Buffering", "no")
+	}
 	w.WriteHeader(res.StatusCode)
 	if debugDrainUpstream {
 		_, _ = io.Copy(io.Discard, res.Body)
@@ -953,7 +970,7 @@ func (h *Handler) sendResponse(w http.ResponseWriter, r *http.Request, res *http
 			stats, _ = h.copyResponseBody(w, r, res)
 		}
 	}
-	h.finishPlaybackLog(r, stats.readBytes, stats.writeBytes)
+	h.finishPlaybackLog(r, stats.readBytes-hotReadBytes(res.Body), stats.writeBytes)
 }
 
 type bodyCopyStats struct {
@@ -961,10 +978,24 @@ type bodyCopyStats struct {
 	writeBytes int64
 }
 
+func isPlaybackBody(r *http.Request, res *http.Response) bool {
+	return r != nil && r.Method == http.MethodGet && res != nil &&
+		(res.StatusCode == http.StatusOK || res.StatusCode == http.StatusPartialContent) &&
+		streamResumeSource(res) != "" && streamResumeResponseLooksLikeMedia(res)
+}
+
+func newBodyCopyWriter(w http.ResponseWriter, r *http.Request, res *http.Response) *bodyCopyWriter {
+	out := &bodyCopyWriter{writer: w}
+	if isPlaybackBody(r, res) {
+		out.firstFlush = http.NewResponseController(w).Flush
+	}
+	return out
+}
+
 func (h *Handler) copyResponseBody(w http.ResponseWriter, r *http.Request, res *http.Response) (bodyCopyStats, error) {
 	started := time.Now()
 	reader := &bodyCopyReader{reader: res.Body, started: started, abort: streamAbortFunc(res)}
-	writer := &bodyCopyWriter{writer: w}
+	writer := newBodyCopyWriter(w, r, res)
 	if r != nil {
 		if abort := reader.abort; abort != nil {
 			// A player that closes its socket cancels the inbound request context,
@@ -974,7 +1005,11 @@ func (h *Handler) copyResponseBody(w http.ResponseWriter, r *http.Request, res *
 			defer stopWatch()
 		}
 	}
-	copied, readErr, writeErr := copyStreamPipelined(writer, reader)
+	hint := int64(0)
+	if res != nil && res.ContentLength > 0 {
+		hint = res.ContentLength
+	}
+	copied, readErr, writeErr := copyStreamPipelinedHint(writer, reader, hint)
 	// io.EOF is how a body normally ends; only a real transport failure is an
 	// error here.
 	if errors.Is(readErr, io.EOF) {
@@ -1002,17 +1037,6 @@ func (h *Handler) copyResponseBody(w http.ResponseWriter, r *http.Request, res *
 		h.logBodyCopyIssue(r, res, copied, err, ctxErr, time.Since(started), reader, writer)
 	}
 	return stats, err
-}
-
-func getBodyCopyBuffer() []byte {
-	return bodyCopyBufferPool.Get().([]byte)
-}
-
-func putBodyCopyBuffer(buf []byte) {
-	if cap(buf) != bodyCopyBufferSize {
-		return
-	}
-	bodyCopyBufferPool.Put(buf[:bodyCopyBufferSize])
 }
 
 type bodyCopyReader struct {
@@ -1069,6 +1093,7 @@ func (r *bodyCopyReader) Read(p []byte) (int, error) {
 
 type bodyCopyWriter struct {
 	writer       io.Writer
+	firstFlush   func() error
 	bytes        int64
 	calls        int64
 	blocked      time.Duration
@@ -1081,10 +1106,19 @@ type bodyCopyWriter struct {
 func (w *bodyCopyWriter) Write(p []byte) (int, error) {
 	started := time.Now()
 	n, err := w.writer.Write(p)
+	// A small initial read can otherwise sit in net/http until the origin
+	// produces another chunk. Flush only once per response, never per packet.
+	if w.firstFlush != nil && err == nil && n > 0 && n == len(p) {
+		if flushErr := w.firstFlush(); !errors.Is(flushErr, http.ErrNotSupported) {
+			err = flushErr
+		}
+		w.firstFlush = nil
+	}
+	finished := time.Now()
 	w.calls++
-	w.blocked += time.Since(started)
-	w.lastDuration = time.Since(started)
-	w.lastAt = time.Now()
+	w.blocked += finished.Sub(started)
+	w.lastDuration = finished.Sub(started)
+	w.lastAt = finished
 	if n > 0 {
 		w.bytes += int64(n)
 	}
@@ -1251,6 +1285,12 @@ func (h *Handler) doFetch(ctx context.Context, client *http.Client, target *url.
 		return nil, err
 	}
 	req.Header = cloneHeader(headers)
+	// A player may close every probe/seek socket. Keep that decision local
+	// to the player; the transport manages its own persistent connections.
+	if (method == http.MethodGet || method == http.MethodHead) &&
+		(req.Header.Get("Range") != "" || client == h.playbackStreamClient || client == h.playbackStreamProbeClient || streamingRE.MatchString(target.Path)) {
+		deleteHeaders(req.Header, "Connection", "Proxy-Connection", "Keep-Alive")
+	}
 	req.Host = target.Host
 	res, err := client.Do(req)
 	if err != nil {
@@ -1267,7 +1307,15 @@ type streamAbortContextKey struct{}
 // streamAbortFunc returns the cancel func that tears down the upstream request
 // behind res, or nil when the response did not come from doFetch.
 func streamAbortFunc(res *http.Response) func() {
-	if res == nil || res.Request == nil {
+	if res == nil {
+		return nil
+	}
+	// runTargetAttempt rebases Request onto the parent for future retries.
+	// The live attempt's cancellation still belongs to the body.
+	if body, ok := res.Body.(*cancelOnCloseBody); ok {
+		return func() { body.cancel(context.Canceled) }
+	}
+	if res.Request == nil {
 		return nil
 	}
 	cancel, _ := res.Request.Context().Value(streamAbortContextKey{}).(context.CancelFunc)

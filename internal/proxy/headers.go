@@ -304,7 +304,8 @@ func rewriteSetCookieHeaders(headers http.Header, prefix string) {
 func copyResponseHeaders(dst http.Header, src http.Header, bodyDecoded bool) {
 	for key, values := range src {
 		lower := strings.ToLower(key)
-		if lower == "transfer-encoding" {
+		switch lower {
+		case "transfer-encoding", "connection", "proxy-connection", "keep-alive":
 			continue
 		}
 		if bodyDecoded && isDecodedBodyHeader(lower) {

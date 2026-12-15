@@ -84,7 +84,7 @@ func (h *Handler) directPlayRedirect(ctx context.Context, r *http.Request, node 
 		return nil, false
 	}
 	path := strings.ToLower(stripOptionalEmbyPrefix(targetURL.Path))
-	if !directPlayPathRE.MatchString(path) {
+	if strings.HasSuffix(path, ".m3u8") || strings.HasSuffix(path, ".mpd") || !directPlayPathRE.MatchString(path) {
 		return nil, false
 	}
 	if policy == storage.DirectPlayAuto && !clientRequestedDirectPlay(r, targetURL.Path) {

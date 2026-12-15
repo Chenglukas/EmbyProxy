@@ -129,12 +129,45 @@ func releaseStreamBytes(n int64) {
 	}
 }
 
+// capGeometryToHint shrinks a geometry that would pin more buffer than the
+// response can possibly use. Range requests (aria2c, players doing piecewise
+// reads) and the JSON/image APIs are often far smaller than the 3 MiB maximum
+// pipeline, so charging every one of them for three 1 MiB chunks wastes memory
+// exactly when many short downloads run at once. A hint <= 0 means "length
+// unknown" and leaves the geometry untouched.
+func capGeometryToHint(g streamGeometry, hint int64) streamGeometry {
+	if hint <= 0 {
+		return g
+	}
+	for g.bytes() > hint {
+		switch {
+		case g.size > streamMinBufferSize:
+			g.size /= 2
+			if g.depth > streamMinBufferDepth {
+				g.depth = streamMinBufferDepth
+			}
+		case g.depth > 1:
+			g.depth--
+		default:
+			return g
+		}
+	}
+	return g
+}
+
 // acquireStreamGeometry reserves buffer budget for one copy, shrinking the
-// chunk size until the reservation fits. The minimum geometry is small enough
-// (64 KiB x 2 = 128 KiB) that it effectively always fits; if even that fails the
-// caller runs unbuffered rather than queueing behind other streams.
+// chunk size and then the depth until the reservation fits. The smallest stage
+// (64 KiB x 1) is tiny enough that it effectively always fits; if even that
+// fails the caller runs unbuffered rather than queueing behind other streams.
 func acquireStreamGeometry() (streamGeometry, bool) {
-	geom := pickStreamGeometry()
+	return acquireStreamGeometryFor(0)
+}
+
+// acquireStreamGeometryFor is acquireStreamGeometry with an optional
+// upper bound on the bytes this copy can carry (the response length). The hint
+// first caps the geometry, then the usual budget shrink loop applies.
+func acquireStreamGeometryFor(hint int64) (streamGeometry, bool) {
+	geom := capGeometryToHint(pickStreamGeometry(), hint)
 	for {
 		if reserveStreamBytes(geom.bytes()) {
 			return geom, true
@@ -146,7 +179,7 @@ func acquireStreamGeometry() (streamGeometry, bool) {
 				geom.depth = streamMinBufferDepth
 			}
 		case geom.depth > 1:
-			geom.depth = 1
+			geom.depth--
 		default:
 			return streamGeometry{}, false
 		}
@@ -219,7 +252,19 @@ type streamChunk struct {
 // It reports the read-side and write-side errors separately so the resume logic
 // can tell "upstream stalled" from "client went away" without guessing.
 func copyStreamPipelined(writer *bodyCopyWriter, reader *bodyCopyReader) (int64, error, error) {
-	geom, ok := acquireStreamGeometry()
+	return copyStreamPipelinedHint(writer, reader, 0)
+}
+
+// copyStreamPipelinedHint is copyStreamPipelined for a response whose length is
+// known (hint > 0). Bodies that fit in a single minimum chunk skip the read-ahead
+// goroutine entirely; larger bodies keep the pipeline but never reserve more
+// buffer than the body itself. Full-size media streams (hint == 0 or > 3 MiB at
+// low load) still get the 1 MiB x 3 geometry, so throughput is unchanged.
+func copyStreamPipelinedHint(writer *bodyCopyWriter, reader *bodyCopyReader, hint int64) (int64, error, error) {
+	if hint > 0 && hint <= int64(streamMinBufferSize) {
+		return copyStreamDirect(writer, reader)
+	}
+	geom, ok := acquireStreamGeometryFor(hint)
 	if !ok {
 		// Budget exhausted even at the minimum geometry: copy straight through
 		// with one small buffer instead of failing the playback.

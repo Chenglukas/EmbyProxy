@@ -11,10 +11,7 @@ import (
 	"time"
 )
 
-const (
-	streamResumeMaxAttempts = 2
-	streamResumeDrainLimit  = 256 * 1024
-)
+const streamResumeMaxAttempts = 2
 
 type upstreamClientContextKey struct{}
 type streamResumeSourceContextKey struct{}
@@ -136,28 +133,13 @@ func (h *Handler) streamResumePlan(r *http.Request, res *http.Response) (streamR
 func (h *Handler) copyResponseBodyWithResume(w http.ResponseWriter, r *http.Request, res *http.Response, plan streamResumePlan) (bodyCopyStats, error) {
 	started := time.Now()
 	reader := &bodyCopyReader{started: started}
-	writer := &bodyCopyWriter{writer: w}
+	writer := newBodyCopyWriter(w, r, res)
 	progress := streamResumeProgress{firstFrom: -1}
 	expectedBytes := plan.responseLength()
 	var sentBytes int64
 	current := res
 	readErr := error(nil)
 
-	if r != nil {
-		// Abort whichever upstream attempt is in flight the moment the client
-		// goes away; context.AfterFunc runs no goroutine until it fires, so this
-		// costs nothing on a stream that ends normally.
-		abortCurrent := func() {
-			if a := reader.abort; a != nil {
-				a()
-			}
-		}
-		stopWatch := context.AfterFunc(r.Context(), abortCurrent)
-		defer stopWatch()
-	}
-
-	buf := getBodyCopyBuffer()
-	defer putBodyCopyBuffer(buf)
 	for {
 		remaining := expectedBytes - sentBytes
 		if remaining <= 0 {
@@ -166,7 +148,19 @@ func (h *Handler) copyResponseBodyWithResume(w http.ResponseWriter, r *http.Requ
 		}
 		reader.reader = io.LimitReader(current.Body, remaining)
 		reader.abort = streamAbortFunc(current)
-		n, chunkReadErr, writeErr := copyStreamResumeChunk(writer, reader, buf)
+		// Bind to this attempt, not the mutable reader shared across retries.
+		var stopWatch func() bool
+		if r != nil && reader.abort != nil {
+			stopWatch = context.AfterFunc(r.Context(), reader.abort)
+		}
+		// Size the pipeline to the remaining range: a 206 Range response from
+		// aria2c or a player's piecewise read may be far smaller than the 3 MiB
+		// maximum geometry, and the old code additionally held an unused 1 MiB
+		// staging buffer per response on top of the pipeline.
+		n, chunkReadErr, writeErr := copyStreamPipelinedHint(writer, reader, remaining)
+		if stopWatch != nil {
+			stopWatch()
+		}
 		sentBytes += n
 		if progress.attempts > 0 {
 			progress.resumedBytes += n
@@ -203,8 +197,10 @@ func (h *Handler) copyResponseBodyWithResume(w http.ResponseWriter, r *http.Requ
 			progress.firstFrom = nextStart
 		}
 		progress.attempts++
+		// A failed body isn't reusable. Another read can block the replacement
+		// stream, and keeping it open can occupy the last upstream slot.
+		closeResponseBody(current)
 		nextResp, err := h.resumeStreamResponse(current, plan, nextStart)
-		drainAndCloseResponseBody(current)
 		if err != nil {
 			progress.err = err
 			progress.resumeErr = true
@@ -224,7 +220,7 @@ func (h *Handler) copyResponseBodyWithResume(w http.ResponseWriter, r *http.Requ
 			"readMs":  reader.blocked.Milliseconds(),
 			"writeMs": writer.blocked.Milliseconds(),
 			"wallMs":  time.Since(started).Milliseconds(),
-			"bufSize": len(buf),
+			"bufSize": streamBufferSize,
 		})
 	}
 	setBodyCopyFirstReadAccessLogFields(requestContext(r), reader, false)
@@ -245,9 +241,17 @@ func (h *Handler) resumeStreamResponse(current *http.Response, plan streamResume
 	if err != nil {
 		return nil, err
 	}
-	nextResp, err := client.Do(nextReq)
+	parent := nextReq.Context()
+	attempt, cancel := context.WithCancelCause(parent)
+	nextResp, err := client.Do(nextReq.WithContext(attempt))
 	if err != nil {
+		cancel(err)
 		return nil, err
+	}
+	// Like runTargetAttempt, keep the parent for the next Range request.
+	nextResp.Body = &cancelOnCloseBody{ReadCloser: nextResp.Body, cancel: cancel}
+	if nextResp.Request != nil {
+		nextResp.Request = nextResp.Request.WithContext(parent)
 	}
 	attachUpstreamClient(nextResp, client)
 	markStreamResumeCandidate(nextResp, streamResumeSource(current))
@@ -256,14 +260,6 @@ func (h *Handler) resumeStreamResponse(current *http.Response, plan streamResume
 		return nil, err
 	}
 	return nextResp, nil
-}
-
-func copyStreamResumeChunk(writer *bodyCopyWriter, reader *bodyCopyReader, buf []byte) (int64, error, error) {
-	// The read-ahead pipeline owns its own buffers; the caller-provided buf is
-	// kept in the signature so callers and tests can stay agnostic about the
-	// buffer geometry.
-	_ = buf
-	return copyStreamPipelined(writer, reader)
 }
 
 func newStreamResumeRequest(base *http.Request, plan streamResumePlan, nextStart int64) (*http.Request, error) {
@@ -396,7 +392,8 @@ func streamResumeResponseLooksLikeMedia(res *http.Response) bool {
 }
 
 func streamResumeManifestContentType(contentType string) bool {
-	return strings.Contains(contentType, "application/vnd.apple.mpegurl") ||
+	return strings.Contains(contentType, "audio/mpegurl") || strings.Contains(contentType, "audio/x-mpegurl") ||
+		strings.Contains(contentType, "application/vnd.apple.mpegurl") ||
 		strings.Contains(contentType, "application/x-mpegurl") ||
 		strings.Contains(contentType, "application/dash+xml")
 }
@@ -508,12 +505,4 @@ func closeResponseBody(res *http.Response) {
 	if res != nil && res.Body != nil {
 		_ = res.Body.Close()
 	}
-}
-
-func drainAndCloseResponseBody(res *http.Response) {
-	if res == nil || res.Body == nil {
-		return
-	}
-	_, _ = io.CopyN(io.Discard, res.Body, streamResumeDrainLimit)
-	_ = res.Body.Close()
 }

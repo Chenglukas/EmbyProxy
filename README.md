@@ -21,7 +21,7 @@ Emby 反向代理：一个二进制把多个 Emby 节点藏到随机路径后面
 管理面板的接口协议。所以上游的节点配置、`data/` 目录、Emby 客户端填法都可以直接沿用，
 本分支不需要额外迁移步骤。
 
-**本分支改了什么**：只动了传输正确性、低内存稳定性、持久化边界和容器部署，
+**本分支改了什么**：只动了传输正确性、低内存稳定性、代理性能、持久化边界和容器部署，
 全部有测试或实测支撑，逐条见 [与上游的差异](#与上游的差异)，完整证据在
 [STABILITY-AUDIT.md](STABILITY-AUDIT.md)。功能上不多不少。
 
@@ -38,6 +38,9 @@ Emby 反向代理：一个二进制把多个 Emby 节点藏到随机路径后面
 - [从源码构建](#从源码构建)
 - [配置项](#配置项)
 - [数据、备份与迁移](#数据备份与迁移)
+- [播放热点缓存部署与验证](#播放热点缓存部署与验证)
+- [起播或拖动后等待](#起播或拖动后等待)
+- [起播有画面但没有声音](#起播有画面但没有声音)
 - [内核参数（带宽上不去的头号原因）](#内核参数带宽上不去的头号原因)
 - [内存预算与低配机器](#内存预算与低配机器)
 - [吞吐实测](#吞吐实测)
@@ -53,6 +56,7 @@ Emby 反向代理：一个二进制把多个 Emby 节点藏到随机路径后面
   客户端不会被 302 甩到真实地址。
 - **断点续传**：透传 `Range` / `If-Range` / `Content-Range`，配合跳片后的缓冲回收，
   拖动进度条不会把上游连接和内存一起拖死。
+- **播放热点缓存**：在内存中保留近期读取的文件头尾和拖动位置，复用前向上游核对权限和文件版本。[部署与验证](#播放热点缓存部署与验证)
 - **上游保号**：登录 / 播放 / 签到三类规则，三种执行方式任选——「按间隔」每 N 天 M 小时跑一次、「每天定时」固定在某个时刻跑、「间隔 + 时段」间隔到了还要落在时段内才跑，防止 Emby 因长期不活跃被回收。
   每条规则可单独启用、留空结束时间表示从开始时间起一直有效、结束早于开始按跨夜处理；
   「立即执行」忽略间隔与时段只跑这一条；「测试账号连通」会分步报告上游连通 / 账号登录 / 媒体库，
@@ -76,6 +80,8 @@ Emby 反向代理：一个二进制把多个 Emby 节点藏到随机路径后面
 | **Linux `splice` 零拷贝泵修字节丢失** | 上游在"上一个请求只消费了 skb 的一部分"时，下一次 splice 会从错位处继续，流里出现静默空洞（表现为视频花屏/卡在某一帧，日志无异常）。改成每次请求都把缓冲完整传输，并用字节级测试覆盖 | `PROXY_SPLICE=on go test ./internal/proxy -run Splice -v` |
 | **低内存自动降档** | 上游按连接写死 32 MiB socket 缓冲，1 GiB 机器上十几条并发就被 OOMKilled（anon-rss 才 19 MB，memcg slab 已 943 MB）。现在按 cgroup 内存上限选档，1.5 GiB 以下自动降到 4 MiB 量级 | 启动日志 `event=memoryBudgetResolved` / `event=socketBufferTuned` |
 | **跳片后的三层回收** | 客户端跳片时上游连接还挂着，缓冲不会自己回来。改为：读侧 `abortRead` + 请求结束时 `context.AfterFunc` 拆连接 + 上游 30 秒不吐字节即断开 | 跳片后看 `event=bodyCopyInterrupted`，观察 RSS 回落 |
+| **拷贝缓冲按响应长度自适应** | 以前每个响应都按 1 MiB × 3 的最大流水线预留，Range、图片、API 这类小响应也照付；续传路径还额外持有一块用不到的 1 MiB staging buffer。现在已知 `Content-Length` 时按长度收缩缓冲（≤64 KiB 直接拷贝），预算不足仍逐档降级，未知长度/大流保持原流水线 | `go test ./internal/proxy -run 'Geometry\|BodyCopy'` |
+| **标准请求共享连接池 + TLS 会话恢复** | 普通 API、跟随重定向、图片三类客户端原本各建一套 transport，空连接池重复占内存；所有上游 transport 也没开 TLS session cache，跨洋断连后每次都要完整握手。现在三者共享一套标准 transport（播放动作/播放流/原始直连仍独立），并为每个上游 transport 配置 LRU 64 的 TLS 会话缓存 | `go test ./internal/proxy -run 'Transport\|TLS'` |
 | **持久化边界补齐** | 控制台历史原本只存在内存（重启即空）、管理员会话原本重启即掉。现在历史索引从磁盘恢复，会话表落 `proxy_kv`（只存 token 哈希） | 重启容器后刷新面板：历史还在、不用重新登录 |
 | **CI 双平台 + splice 专项** | 上游 CI 只在 ubuntu 跑；splice 是 Linux 专有路径，必须有独立用例 | `.github/workflows/ci.yml` |
 | **容器加固** | 非 root（uid 10001）、只读根文件系统、`cap_drop: ALL`、`no-new-privileges`、内置 healthcheck、`stop_grace_period: 25s`、日志滚动上限、amd64+arm64 双架构 | 本 README 的部署章节 |
@@ -378,6 +384,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 | `PROXY_GOGC` | 低档 50 / 常规 100 | GC 频率；调低更省内存、更吃 CPU |
 | `PROXY_SOCKET_BUFFER_KB` | 内存预算的 1/256，上限 32768 | 单连接 socket 缓冲请求值（KiB），会被低内存档夹到安全上限 |
 | `PROXY_STREAM_BUDGET_MB` | 低档 170 / 常规 192 | 全站流式拷贝缓冲总量上限 |
+| `PROXY_HOT_CACHE_MB` | 自动 | 播放热点数据容量（MiB）。自动取内存预算的 1/64，向下取整，最高 64；探测失败或不足 1 MiB 时关闭。手动设 `0` 关闭，`1` 至 `256` 指定容量 |
 | `PROXY_TTL_MAP_CAP` | 低档 20000 / 常规 100000 | TTL 缓存条目上限 |
 | `PROXY_UPSTREAM_IDLE_SEC` | `30` | 上游多少秒不吐字节就断开（夹在 5..600）。跳片后靠它回收连接 |
 | `PROXY_NO_IDLE_DEADLINE` | 空 | 设为任意非空值即关闭上游空闲断开，**仅排障用** |
@@ -423,6 +430,60 @@ sqlite3 data/proxy.db ".backup 'backup.db'"     # 宿主机需要装 sqlite3
 
 **别把 `data/` 放在 NFS / SMB / Windows 共享目录上**：SQLite 的文件锁语义在网络文件系统上
 不可靠，轻则 `database is locked`，重则库损坏。
+
+## 播放热点缓存部署与验证
+
+**推送到 `main` 只跑 CI，发布版本标签后才会更新 GHCR 镜像。** 要立即使用 `main`，在完整源码仓库的 `main` 分支执行下列命令。先按上面的 Compose 步骤准备 `.env`、`./data`，升级时保留原数据目录和管理员配置，建议先备份。重建容器会中断当前播放。
+
+```bash
+git pull --ff-only origin main
+export EMBYPROXY_IMAGE=embyproxy:local
+COMMIT=$(git rev-parse --short HEAD) docker compose build app
+docker compose up -d --pull never --force-recreate app
+docker compose ps app
+docker compose logs --tail=50 app
+```
+
+后续沿用本地构建时，在 `.env` 固定 `EMBYPROXY_IMAGE=embyproxy:local`，启动仍带 `--pull never`。切回正式版时取消上面导出的变量（`unset EMBYPROXY_IMAGE`），恢复 `.env` 原镜像配置，再执行 `docker compose pull app && docker compose up -d app`。
+
+- **默认开启**：1 GiB 环境默认 16 MiB，按需分配 64 KiB 数据页，按最近使用顺序淘汰，5 分钟未访问的页过期。每个实例独立，重启清空；无需迁移数据库或挂载新目录。索引另占少量内存，命中时的临时副本计入流式拷贝预算。
+- **调整或关闭**：在 `.env` 写 `PROXY_HOT_CACHE_MB=16` 或 `PROXY_HOT_CACHE_MB=0`。本地镜像重新执行上面的 `up` 命令，正式镜像执行 `docker compose up -d --force-recreate app`。只执行 `restart` 不会更新容器环境变量。纯 Docker 用 `-e PROXY_HOT_CACHE_MB=16` 重建，二进制启动前设置同名环境变量。
+- **适用范围**：普通反代原片流按实际读取缓存头部 4 MiB、尾部 2 MiB 和中段请求起点后最多 1 MiB，未读部分不预取。只对单段 Range GET 复用连续前缀，每次最多 4 MiB。请求路径、节点、最终目标、IP、身份、查询串或请求头变化都可能导致未命中。直连 302、HLS 清单、条件请求、多段 Range、弱或缺失 ETag、压缩响应及上游 `private` / `no-store` 等情况跳过复用。
+- **校验与收益**：命中时用 `If-Range` 请求余下部分，完整命中也向上游取最后 1 字节。核对 `206`、强 ETag、最终 URL、总大小与区间后才发送缓存。版本或区间不一致时按原请求重取；鉴权失败直接走原错误处理。节省重复下载量，仍有一次上游往返。若上游频繁换签或不兼容 `If-Range`，可关闭对比。
+
+验证时，用同一个有效播放地址和身份连续请求两次，避免将带密钥的 URL 贴进公开日志。下面的 `PLAY_URL` 需在本机预先设置为带有效鉴权的代理地址：
+
+```bash
+for i in 1 2; do
+  curl -fsS -r 0-131071 -o /dev/null -w 'HTTP %{http_code} bytes=%{size_download} first=%{time_starttransfer}\n' "$PLAY_URL"
+done
+docker compose logs --tail=100 app | grep hotCache
+```
+
+支持 Range 且足够大的文件，两次均应看到 `206` 和 `131072` 字节。开启访问日志后查 `hotCache=miss`（未命中）、`hit`（命中）、`fallback`（按原范围重取）或 `bypass`（跳过），`hotCacheBytes` 表示选用的缓存前缀长度。关闭缓存或请求未进入候选路径时可能没有该字段。
+
+## 起播或拖动后等待
+
+默认转发路径下，媒体 `200` / `206` 响应在首次写入数据时立即刷新一次，后续保持批量传输。
+播放器关闭短请求时，已完整读完的上游连接仍可复用。若前面还有 Nginx，确认它接受
+`X-Accel-Buffering: no`，或仅在媒体转发位置设置 `proxy_buffering off;`。
+
+用同一客户端、同一片源对比直连、仅经过 EmbyProxy、经过完整入口三种情况。拖动后查看对应请求的访问日志：
+
+- 非零起点的 `Range` 通常应返回 `206`，`Content-Range` 起点应与请求一致。若返回 `200`，检查上游是否忽略范围或 `If-Range` 校验是否失效。
+- `responseReadyMs` 高：检查线路、建连、重定向和上游处理。`firstReadMs` 高：响应已就绪，但代理读到首批正文较晚。两者都不是客户端首帧时间。
+- 两项都低时，对比入口缓冲、实际下载速度与影片码率，再检查客户端预读、关键帧间隔和转码分片耗时。若返回 `302` 由客户端直连，视频传输耗时应在最终地址测量。
+
+回归测试：`go test ./internal/proxy -run 'TestPlayback(PrefixBeforeTail|ShortConnections|WriteFailure|RepeatedResume|FlushExcludes)' -count=1 -v`。
+
+## 起播有画面但没有声音
+
+先看 Emby 播放信息，确认是转码分片还是原片直放：
+
+- **HLS 独立音轨**：检查主清单 `#EXT-X-MEDIA:TYPE=AUDIO` 的 `URI`、音频子清单及首个音频分片。代理会给根相对路径和普通代理模式下的同上游绝对路径补齐节点前缀，保留 `AudioStreamIndex` 等参数。观察首个音频请求是否出现 404、重试或明显晚于视频。入口反代应保留节点路径和查询串，避免额外缓冲。
+- **原片直放**：同一文件的音视频字节一起传输。用同一客户端、同一音轨对比直连与反代；两者都静音时，检查片源音轨起始时间，临时关闭播放器的音频直通或切换 AAC 音轨对比。客户端收到直连 `302` 后，媒体流量走最终地址。
+
+专项回归：`go test ./internal/proxy -run 'HotCache|HLS|DirectPlaySkipsManifests' -count=1 -v`。
 
 ## 内核参数（带宽上不去的头号原因）
 
@@ -514,10 +575,13 @@ docker compose logs | grep -E 'memoryBudgetResolved|socketBufferTuned'
 | 流式拷贝预算 | 内存/6（夹在 32..192 MB，1 GiB → 170 MB） | 同左（大机器到 192 MB 封顶） |
 | TTL 缓存条目 | 20 000 | 100 000 |
 | 日志环 / 历史文件 | 500 条 / 5 个 | 2000 条 / 20 个 |
-| 空闲连接数 | 8 / 节点 | 64 / 节点 |
+| 空闲连接数（每个 transport、每主机） | 8 | 64 |
 
-单个连接的拷贝缓冲基数 1 MiB，预算不足时自动降到 512 KiB / 256 KiB，再不够就走
-无缓冲直拷——所以低配机器上的表现是"吞吐略降"，不是"直接 OOM"。
+单个连接的拷贝缓冲最大档为 **1 MiB × 3 块**（未知长度或大流）；已知 `Content-Length`
+的小响应会按长度收缩到 512 KiB、256 KiB、128 KiB、64 KiB，≤64 KiB 直接直拷。预算不足时
+继续降低块数与块大小，最终走 64 KiB 直拷——所以低配机器上的表现是"吞吐略降"或"小响应少占内存"，
+不是"直接 OOM"。播放动作、播放流、原始直连各自使用独立 transport；普通 API、图片和
+跟随重定向共享一套标准 transport（空闲连接上限按每个 transport 单独计算）。
 
 想验证选档是否正确：
 

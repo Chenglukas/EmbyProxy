@@ -297,7 +297,12 @@ func (h *Handler) handleMediaProxy(ctx context.Context, r *http.Request, node st
 		client = h.defaultFollowClient
 	}
 	fetchStarted := time.Now()
-	res, err := h.doFetch(ctx, client, targetURL, r.Method, hClean, body)
+	var res *http.Response
+	if h.hotCache != nil && isStreamingMedia && !isImageAPI && !probeDirectExternalRedirect {
+		res, err = h.fetchHot(ctx, client, r, targetURL, hClean, clientIP)
+	} else {
+		res, err = h.doFetch(ctx, client, targetURL, r.Method, hClean, body)
+	}
 	if err != nil {
 		finishImageCacheFill()
 		capture.SetErrorMeta(r, stage, err, map[string]any{"meta": map[string]any{"targetAttemptMs": time.Since(fetchStarted).Milliseconds()}})
@@ -365,7 +370,16 @@ func (h *Handler) handleMediaProxy(ctx context.Context, r *http.Request, node st
 		finishImageCacheFill()
 	}
 	finalRes := res
-	if out, ok, err := h.rewriteMediaSourceResponse(ctx, r, res, headers, node, parsed, targetURL, targetURL, hClean); err != nil {
+	if isPlaybackAPI && shouldRewriteHLS(r, res, headers, targetURL) {
+		prefix := routePrefix(parsed.Name, node.Secret)
+		deleteHeaders(headers, "ETag", "Content-Digest", "Digest", "Repr-Digest", "Accept-Ranges")
+		finalRes, err = rewriteProxyResponseBody(res, headers, func(raw []byte) []byte {
+			return rewriteHLS(raw, prefix, node)
+		})
+		if err != nil {
+			return nil, err
+		}
+	} else if out, ok, err := h.rewriteMediaSourceResponse(ctx, r, res, headers, node, parsed, targetURL, targetURL, hClean); err != nil {
 		return nil, err
 	} else if ok {
 		finalRes = out

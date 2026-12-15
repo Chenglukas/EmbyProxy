@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -111,6 +112,20 @@ func TestDirectPlaySelfLinkPointsAtProxy(t *testing.T) {
 	}
 	if !strings.Contains(target, "provider.example") {
 		t.Fatalf("opened target = %q, want the upstream url", target)
+	}
+}
+
+func TestDirectPlaySkipsManifests(t *testing.T) {
+	h := newProxyTestHandler(t, storage.Node{DirectPlay: storage.DirectPlayRedirect})
+	h.playbackStreamClient = noRedirectClient(func(r *http.Request) (*http.Response, error) {
+		return bytesResponse(http.StatusOK, []byte("#EXTM3U\n"), nil), nil
+	})
+	for _, path := range []string{"/emby/videos/1/stream.m3u8", "/emby/audio/1/stream.MPD", "/emby/videos/1/original.M3U8"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://proxy.example/node/secret"+path+"?Static=true", nil))
+		if w.Code != http.StatusOK {
+			t.Errorf("%s: got %d, want proxied 200", path, w.Code)
+		}
 	}
 }
 
