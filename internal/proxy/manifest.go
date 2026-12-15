@@ -11,7 +11,19 @@ import (
 )
 
 func shouldRewriteHLS(r *http.Request, res *http.Response, headers http.Header, target *url.URL) bool {
-	if r.Method != http.MethodGet || res.StatusCode != http.StatusOK || r.Header.Get("Range") != "" || headers.Get("Content-Range") != "" {
+	// Players may probe every URL with bytes=0-, including audio playlists.
+	// Rewrite only a complete representation, never a playlist fragment.
+	rg := r.Header.Get("Range")
+	if r.Method != http.MethodGet || len(r.Header.Values("Range")) > 1 || (rg != "" && !streamResumeInitialFullRange(rg)) {
+		return false
+	}
+	if res.StatusCode == http.StatusPartialContent {
+		start, end, total, ok := parseStreamContentRange(headers.Get("Content-Range"))
+		if rg == "" || !ok || start != 0 || total <= 0 || end != total-1 || len(headers.Values("Content-Range")) != 1 ||
+			(res.ContentLength > 0 && res.ContentLength != total) {
+			return false
+		}
+	} else if res.StatusCode != http.StatusOK || headers.Get("Content-Range") != "" {
 		return false
 	}
 	ct, _, _ := strings.Cut(headers.Get("Content-Type"), ";")

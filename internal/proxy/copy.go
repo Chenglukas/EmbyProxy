@@ -261,7 +261,8 @@ func copyStreamPipelined(writer *bodyCopyWriter, reader *bodyCopyReader) (int64,
 // buffer than the body itself. Full-size media streams (hint == 0 or > 3 MiB at
 // low load) still get the 1 MiB x 3 geometry, so throughput is unchanged.
 func copyStreamPipelinedHint(writer *bodyCopyWriter, reader *bodyCopyReader, hint int64) (int64, error, error) {
-	if hint > 0 && hint <= int64(streamMinBufferSize) {
+	// With just one buffer every read waits for a write anyway.
+	if hint > 0 && hint < 2*streamMinBufferSize {
 		return copyStreamDirect(writer, reader)
 	}
 	geom, ok := acquireStreamGeometryFor(hint)
@@ -271,14 +272,18 @@ func copyStreamPipelinedHint(writer *bodyCopyWriter, reader *bodyCopyReader, hin
 		return copyStreamDirect(writer, reader)
 	}
 	defer releaseStreamBytes(geom.bytes())
+	if geom.depth == 1 {
+		return copyStreamDirect(writer, reader)
+	}
 	return copyStreamPipelinedGeom(writer, reader, geom)
 }
 
 func copyStreamPipelinedGeom(writer *bodyCopyWriter, reader *bodyCopyReader, geom streamGeometry) (int64, error, error) {
 	pool := streamPoolFor(geom.size)
 	free := make(chan []byte, geom.depth)
+	// Let the first read begin without waiting for all buffers to allocate.
 	for i := 0; i < geom.depth; i++ {
-		free <- pool.get()
+		free <- nil
 	}
 	chunks := make(chan streamChunk, geom.depth)
 	stop := make(chan struct{})
@@ -293,6 +298,9 @@ func copyStreamPipelinedGeom(writer *bodyCopyWriter, reader *bodyCopyReader, geo
 			case buf = <-free:
 			case <-stop:
 				return
+			}
+			if buf == nil {
+				buf = pool.get()
 			}
 			n, err := reader.Read(buf)
 			if n == 0 && err == nil {
@@ -361,9 +369,8 @@ func copyStreamPipelinedGeom(writer *bodyCopyWriter, reader *bodyCopyReader, geo
 	}
 }
 
-// copyStreamDirect is the unbuffered fallback: one minimum-size chunk, no
-// read-ahead. Only reached when the budget cannot even host the minimum
-// pipeline, so it optimises for staying alive rather than for speed.
+// copyStreamDirect uses one minimum-size chunk without read-ahead for
+// short responses or when the budget cannot host two buffers.
 func copyStreamDirect(writer *bodyCopyWriter, reader *bodyCopyReader) (int64, error, error) {
 	pool := streamPoolFor(streamMinBufferSize)
 	buf := pool.get()

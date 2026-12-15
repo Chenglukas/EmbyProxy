@@ -464,9 +464,14 @@ docker compose logs --tail=100 app | grep hotCache
 
 ## 起播或拖动后等待
 
-默认转发路径下，媒体 `200` / `206` 响应在首次写入数据时立即刷新一次，后续保持批量传输。
+默认转发路径下，媒体 `200` / `206` 响应首次写入数据时立即刷新。后续小包（≤ 4 KiB）按 20 ms 窗口合并刷新，避免稀疏音频一直等到下个数据块；大块数据保持批量传输。
 播放器关闭短请求时，已完整读完的上游连接仍可复用。若前面还有 Nginx，确认它接受
 `X-Accel-Buffering: no`，或仅在媒体转发位置设置 `proxy_buffering off;`。
+
+可续传的媒体响应若有强 ETag、支持字节范围且长度已知，默认在单次上游读取连续 5 秒没有数据后尝试 `Range` + `If-Range`，最多续传 2 次。最后一次沿用常规连接超时。等待下游写入时不启动新的读计时。
+环境变量 `PROXY_RESUME_IDLE_MS` 可设为 `500` 到 `600000`（毫秒），`0` 关闭提前恢复，常规连接超时仍有效。转码分片生成较慢时可调高阈值；不建议直接用最低值。实验性的 Linux 零拷贝路径使用独立的 `PROXY_SPLICE_IDLE`。
+
+若 HLS 有画面但缺音轨，检查播放器带 `Range: bytes=0-` 获取的完整清单。重写后返回 `200` 与新长度，同源根路径音轨地址应包含节点前缀。真正的局部清单按原范围透传。
 
 用同一客户端、同一片源对比直连、仅经过 EmbyProxy、经过完整入口三种情况。拖动后查看对应请求的访问日志：
 
@@ -474,7 +479,7 @@ docker compose logs --tail=100 app | grep hotCache
 - `responseReadyMs` 高：检查线路、建连、重定向和上游处理。`firstReadMs` 高：响应已就绪，但代理读到首批正文较晚。两者都不是客户端首帧时间。
 - 两项都低时，对比入口缓冲、实际下载速度与影片码率，再检查客户端预读、关键帧间隔和转码分片耗时。若返回 `302` 由客户端直连，视频传输耗时应在最终地址测量。
 
-回归测试：`go test ./internal/proxy -run 'TestPlayback(PrefixBeforeTail|ShortConnections|WriteFailure|RepeatedResume|FlushExcludes)' -count=1 -v`。
+回归测试：`go test ./internal/proxy -run 'TestPlayback|TestHLS|TestSplice' -count=1 -v`。复制微基准：`go test ./internal/proxy -run '^$' -bench BenchmarkPlaybackDelivery -benchmem`，该指标不含网络及解码耗时。
 
 ## 起播有画面但没有声音
 

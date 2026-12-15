@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -130,10 +131,42 @@ func (h *Handler) streamResumePlan(r *http.Request, res *http.Response) (streamR
 	}
 }
 
+func resumeReadIdle() time.Duration {
+	ms, err := strconv.Atoi(strings.TrimSpace(os.Getenv("PROXY_RESUME_IDLE_MS")))
+	if err == nil && (ms == 0 || ms >= 500 && ms <= 600000) {
+		return time.Duration(ms) * time.Millisecond
+	}
+	return 5 * time.Second
+}
+
+// Arm only during an actual origin read. A full pipeline (client paused)
+// must not consume the retry budget. The callback owns only this attempt.
+type idleResumeReader struct {
+	io.Reader
+	idle  time.Duration
+	abort func()
+	timer *time.Timer
+}
+
+func (r *idleResumeReader) Read(p []byte) (int, error) {
+	if r.timer == nil {
+		r.timer = time.AfterFunc(r.idle, r.abort)
+	} else {
+		r.timer.Reset(r.idle)
+	}
+	n, err := r.Reader.Read(p)
+	if !r.timer.Stop() {
+		return n, os.ErrDeadlineExceeded
+	}
+	return n, err
+}
+
 func (h *Handler) copyResponseBodyWithResume(w http.ResponseWriter, r *http.Request, res *http.Response, plan streamResumePlan) (bodyCopyStats, error) {
 	started := time.Now()
 	reader := &bodyCopyReader{started: started}
 	writer := newBodyCopyWriter(w, r, res)
+	defer writer.stopFlush()
+	idle := resumeReadIdle()
 	progress := streamResumeProgress{firstFrom: -1}
 	expectedBytes := plan.responseLength()
 	var sentBytes int64
@@ -148,6 +181,11 @@ func (h *Handler) copyResponseBodyWithResume(w http.ResponseWriter, r *http.Requ
 		}
 		reader.reader = io.LimitReader(current.Body, remaining)
 		reader.abort = streamAbortFunc(current)
+		// Leave the final attempt on the regular socket deadline. Only
+		// accelerate retries when If-Range can use a strong entity tag.
+		if idle > 0 && progress.attempts < streamResumeMaxAttempts && reader.abort != nil && hotTagRE.MatchString(plan.validator.etag) {
+			reader.reader = &idleResumeReader{Reader: reader.reader, idle: idle, abort: reader.abort}
+		}
 		// Bind to this attempt, not the mutable reader shared across retries.
 		var stopWatch func() bool
 		if r != nil && reader.abort != nil {
@@ -284,6 +322,14 @@ func newStreamResumeRequest(base *http.Request, plan streamResumePlan, nextStart
 }
 
 func validateStreamResumeResponse(resp *http.Response, plan streamResumePlan, nextStart int64) error {
+	if plan.validator == (streamResumeValidator{}) {
+		return errors.New("stream resume missing validator")
+	}
+	return validateResumeSpan(resp, plan, nextStart)
+}
+
+// Only opt-in splice allows a range-only check for unversioned origins.
+func validateResumeSpan(resp *http.Response, plan streamResumePlan, nextStart int64) error {
 	if resp == nil {
 		return errors.New("stream resume response missing")
 	}
@@ -296,11 +342,11 @@ func validateStreamResumeResponse(resp *http.Response, plan streamResumePlan, ne
 	if streamResumeMultipart(resp.Header) {
 		return errors.New("stream resume response returned multipart ranges")
 	}
-	if !plan.validator.matches(resp.Header) {
+	if plan.validator != (streamResumeValidator{}) && !plan.validator.matches(resp.Header) {
 		return errors.New("stream resume validator changed")
 	}
 	start, end, total, ok := parseStreamContentRange(resp.Header.Get("Content-Range"))
-	if !ok {
+	if !ok || len(resp.Header.Values("Content-Range")) != 1 {
 		return errors.New("stream resume response missing valid content range")
 	}
 	if start != nextStart || end != plan.rangeEnd || total != plan.resourceSize {

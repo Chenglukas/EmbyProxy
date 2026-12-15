@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -73,16 +74,9 @@ var (
 // and macOS the whole path is dead code instead of a runtime failure that would
 // already have hijacked the connection before discovering it cannot splice.
 
-// transportReadBuffer mirrors upstreamReadBufferSize: reads of at least this size
-// against an empty transport buffer go straight to the socket, so it is also the
-// slice size drainPrefix uses to keep that buffer empty.
-const transportReadBuffer = upstreamReadBufferSize
-
-// spliceDrainSize is how much of the body is moved in user space before the kernel
-// pump takes over. It must be at least one whole transport buffer: the drain ends
-// with an empty transport buffer only if every read it issued asked for a full one,
-// and a body offset that matches the socket is what the pump depends on.
-const spliceDrainSize = transportReadBuffer
+// One full-sized Read empties bufio or reads directly from the socket.
+// Waiting to fill the slice would delay a short initial packet.
+const spliceDrainSize = upstreamReadBufferSize
 
 // spliceMinBodyDefault is the smallest body worth hijacking the connection for:
 // below it the user-space path is already faster than the setup cost, and
@@ -120,44 +114,16 @@ func (h *Handler) spliceMinBody(r *http.Request) int64 {
 // therefore comes from the pump, and a stalled upstream is repaired by re-requesting
 // the missing range (spliceResumeTail) rather than by resuming the body reader.
 
-// drainPrefix pulls the first spliceDrainSize bytes of the body out of the transport
-// and leaves its read buffer empty, so the pump that takes over the socket continues
-// exactly where this left off.
-//
-// The one rule that makes that true: every read asks for a whole transport buffer.
-// A bufio.Reader with len(p) >= len(buf) reads straight from the socket and parks
-// nothing; a smaller request fills the buffer and returns only the part asked for,
-// leaving the rest - bytes the socket no longer holds - parked and about to be
-// skipped by the pump. Measured on Linux: a drain that ended on a short request left
-// 3961 and 65401 bytes behind on the 5 MiB and 8 MiB splice tests, i.e. a silent gap
-// in the client stream with the total length still correct.
-//
-// buf therefore has to be transportReadBuffer larger than the target, because a full
-// read can overshoot it by up to one buffer. The overshoot is returned as part of the
-// prefix and written to the client, which is why the prefix length is not fixed.
-func drainPrefix(body io.Reader, buf []byte) (int, error) {
-	var total int
-	for total < spliceDrainSize {
-		end := total + transportReadBuffer
-		if end > len(buf) {
-			end = len(buf)
-		}
-		if end <= total {
-			break
-		}
-		n, err := body.Read(buf[total:end])
-		total += n
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return total, nil
-			}
-			return total, err
-		}
-		if n == 0 {
-			return total, nil
-		}
+// Preserve the attempt's cancellation hook when falling back after a read.
+func replaySplicePrefix(res *http.Response, prefix []byte) {
+	body := &res.Body
+	if b, ok := res.Body.(*cancelOnCloseBody); ok {
+		body = &b.ReadCloser
 	}
-	return total, nil
+	*body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(prefix), *body), *body}
 }
 
 // spliceChunkSize bounds one splice(2) call; the kernel moves at most a pipe
@@ -320,6 +286,9 @@ func (h *Handler) trySpliceResponse(w http.ResponseWriter, r *http.Request, res 
 	if r.Method != http.MethodGet {
 		return bailSplice("method")
 	}
+	if !isPlaybackBody(r, res) {
+		return bailSplice("non-media")
+	}
 	if r.TLS != nil || res.TLS != nil {
 		return bailSplice("tls")
 	}
@@ -357,39 +326,30 @@ func (h *Handler) trySpliceResponse(w http.ResponseWriter, r *http.Request, res 
 		return bailSplice("small-body")
 	}
 
-	// Pull whatever net/http already buffered for the body. A read of exactly the
-	// transport buffer size empties that buffer, so the socket afterwards holds
-	// only unspliced bytes.
-	// One transport buffer of slack: drainPrefix reads in full-buffer slices, so the
-	// last read can overshoot the target by up to that much and still be kept.
-	prefix := make([]byte, spliceDrainSize+transportReadBuffer)
-
-	n, prefixErr := drainPrefix(res.Body, prefix)
+	prefix := make([]byte, spliceDrainSize)
+	n, prefixErr := res.Body.Read(prefix)
 	if n <= 0 {
 		return bailSplice("empty-prefix")
 	}
-	if prefixErr != nil && !errors.Is(prefixErr, io.EOF) {
-		// Recorded only: the bytes already drained are kept, and the pump is about
-		// to fail on its own read and hand the tail to the ranged resume.
-		spliceTracef("spliceStage prefixErr=%v prefix=%d", prefixErr, n)
-	}
-	// A short read that also carried an error (upstream reset while the first
-	// bytes were being pulled) must not fall back: those n bytes are already out
-	// of the body, so the buffered path would restart at offset n and shift the
-	// whole stream. Carry on instead - the splice read error triggers the ranged
-	// resume, which starts exactly after the bytes already delivered.
 	prefix = prefix[:n]
+	if prefixErr != nil || int64(n) >= res.ContentLength {
+		replaySplicePrefix(res, prefix)
+		return bailSplice("prefix-only")
+	}
 
 	hijacker := w.(http.Hijacker)
 	clientConn, rw, err := hijacker.Hijack()
 	if err != nil {
+		replaySplicePrefix(res, prefix)
 		return bailSplice("hijack")
 	}
 	// From here the connection is ours: a failure can only close it, never fall
 	// back to net/http.
+	defer clientConn.Close()
 	clientTCP := unwrapTCPConn(clientConn)
 	header := w.Header()
 	copyResponseHeaders(header, res.Header, res.Uncompressed)
+	header.Set("X-Accel-Buffering", "no")
 	header.Del("Content-Length")
 	header.Set("Content-Length", strconv.FormatInt(res.ContentLength, 10))
 	for _, key := range hopByHopHeaders {
@@ -403,7 +363,14 @@ func (h *Handler) trySpliceResponse(w http.ResponseWriter, r *http.Request, res 
 	stats := bodyCopyStats{}
 	started := time.Now()
 	writeErr := writeSplicedHead(rw.Writer, res.StatusCode, header, prefix)
-	if writeErr == nil && clientTCP != nil {
+	if writeErr != nil {
+		return stats, true
+	}
+	if clientTCP == nil {
+		copied, _ := io.CopyN(clientConn, res.Body, res.ContentLength-int64(n))
+		return bodyCopyStats{readBytes: int64(n) + copied, writeBytes: int64(n) + copied}, true
+	}
+	{
 		SetAccessLogField(requestContext(r), "streamCopyMode", "splice")
 		remaining := res.ContentLength - int64(len(prefix))
 		var moved int64
@@ -423,7 +390,9 @@ func (h *Handler) trySpliceResponse(w http.ResponseWriter, r *http.Request, res 
 		}
 	}
 	var tailErr error
-	if writeErr != nil && !errors.Is(writeErr, io.EOF) && !errors.Is(writeErr, errSpliceWriteStall) && clientTCP != nil && res.ContentLength > stats.writeBytes {
+	if writeErr != nil && !errors.Is(writeErr, errSpliceWriteStall) && res.ContentLength > stats.writeBytes {
+		// Release the failed connection before acquiring another pool slot.
+		closeResponseBody(res)
 		// Upstream stalled mid-stream: keep the same client socket and fetch the
 		// missing tail in user space, which preserves transparent resume.
 		var resumed int64
@@ -431,8 +400,8 @@ func (h *Handler) trySpliceResponse(w http.ResponseWriter, r *http.Request, res 
 		stats.readBytes += resumed
 		stats.writeBytes += resumed
 		SetAccessLogField(requestContext(r), "streamCopyMode", "splice+resume")
+		writeErr = tailErr
 	}
-	_ = clientConn.Close()
 	if tailErr != nil && h.log != nil {
 		h.log.Warn("copy", "splice resume failed", map[string]any{
 			"event": "spliceResumeFailed",
@@ -464,8 +433,13 @@ func (h *Handler) spliceResumeTail(client *net.TCPConn, res *http.Response, sent
 	base := res.Request
 	upstream := upstreamClientForResponse(res)
 	if base == nil || base.URL == nil || upstream == nil {
-		return 0, nil
+		return 0, errors.New("missing splice resume source")
 	}
+	validator, valid := newStreamResumeValidator(res.Header)
+	if !valid && (res.Header.Get("ETag") != "" || res.Header.Get("Last-Modified") != "") {
+		return 0, errors.New("unusable splice validator")
+	}
+	plan := streamResumePlan{rangeEnd: total - 1, resourceSize: total, validator: validator}
 	pool := streamPoolFor(bodyCopyBufferSize)
 	buf := pool.get()
 	defer pool.put(buf)
@@ -475,21 +449,23 @@ func (h *Handler) spliceResumeTail(client *net.TCPConn, res *http.Response, sent
 	for attempt := 0; attempt < streamResumeMaxAttempts && sent+resumed < total; attempt++ {
 		offset := sent + resumed
 		spliceTracef("spliceResume offset=%d total=%d", offset, total)
-		req := base.Clone(context.Background())
-		req.Header = base.Header.Clone()
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, total-1))
+		req, err := newStreamResumeRequest(base, plan, offset)
+		if err != nil {
+			return resumed, err
+		}
 		resp, err := upstream.Do(req)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+		if err := validateResumeSpan(resp, plan, offset); err != nil {
 			_ = resp.Body.Close()
-			lastErr = fmt.Errorf("resume status %d", resp.StatusCode)
-			continue
+			return resumed, err
 		}
-		_ = client.SetWriteDeadline(time.Now().Add(proxyConnIdleTimeout))
-		copied, copyErr := io.CopyBuffer(client, io.LimitReader(resp.Body, total-offset), buf)
+		lastErr = nil
+		// Refresh the deadline on each write, not once for a multi-GB tail.
+		out := &idleTimeoutConn{Conn: client, timeout: proxyConnIdleTimeout}
+		copied, copyErr := io.CopyBuffer(out, io.LimitReader(resp.Body, total-offset), buf)
 		resumed += copied
 		_ = resp.Body.Close()
 		if copyErr != nil {

@@ -3,6 +3,7 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -435,6 +436,86 @@ func TestSpliceResumesAfterUpstreamDrop(t *testing.T) {
 	}
 	if delta := spliceBytes.Load() - bytesBefore; delta < firstChunk {
 		t.Fatalf("spliceBytes delta = %d, want >= %d", delta, firstChunk)
+	}
+}
+
+type failedHijacker struct {
+	*httptest.ResponseRecorder
+	called bool
+}
+
+func (w *failedHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.called = true
+	return nil, nil, http.ErrNotSupported
+}
+
+func TestSpliceHijackFallback(t *testing.T) {
+	t.Setenv("PROXY_SPLICE", "on")
+	payload := make([]byte, 1<<20)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		_, _ = w.Write(payload)
+	}))
+	defer origin.Close()
+	h := newLowMemEnv(t, origin.URL)
+	defer h.CloseAllIdleConnections()
+	out := &failedHijacker{ResponseRecorder: httptest.NewRecorder()}
+	h.ServeHTTP(out, httptest.NewRequest("GET", latencyStreamPath, nil))
+	if !out.called || !bytes.Equal(out.Body.Bytes(), payload) {
+		t.Fatalf("hijack=%t, got %d bytes", out.called, out.Body.Len())
+	}
+}
+
+func TestSpliceRejectsWrongTail(t *testing.T) {
+	t.Setenv("PROXY_SPLICE", "on")
+	const total = 1 << 20
+	for _, mode := range []string{"ignored", "offset", "version"} {
+		t.Run(mode, func(t *testing.T) {
+			checked := make(chan struct{}, 2)
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "video/mp4")
+				w.Header().Set("Accept-Ranges", "bytes")
+				w.Header().Set("ETag", `"a"`)
+				if r.Header.Get("Range") == "" {
+					w.Header().Set("Content-Length", strconv.Itoa(total))
+					_, _ = io.WriteString(w, "abc")
+					return
+				}
+				checked <- struct{}{}
+				if r.Header.Get("If-Range") != `"a"` || r.Header.Get("Range") != "bytes=3-1048575" {
+					t.Error("bad range or validator")
+				}
+				if mode != "ignored" {
+					if mode == "version" {
+						w.Header().Set("ETag", `"b"`)
+					}
+					start := 3
+					if mode == "offset" {
+						start = 2
+					}
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, total-1, total))
+					w.WriteHeader(206)
+				}
+				_, _ = w.Write(make([]byte, total-3))
+			}))
+			defer origin.Close()
+			front := newSpliceProxyFront(t, origin.URL)
+			client := front.Client()
+			client.Timeout = 3 * time.Second
+			res, err := client.Get(front.URL + "/node/splice-secret/emby/videos/1/stream.mp4")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			got, err := io.ReadAll(res.Body)
+			if !errors.Is(err, io.ErrUnexpectedEOF) || string(got) != "abc" || len(checked) != 1 {
+				t.Fatalf("bytes=%d, err=%v, retries=%d", len(got), err, len(checked))
+			}
+		})
 	}
 }
 

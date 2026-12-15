@@ -987,7 +987,7 @@ func isPlaybackBody(r *http.Request, res *http.Response) bool {
 func newBodyCopyWriter(w http.ResponseWriter, r *http.Request, res *http.Response) *bodyCopyWriter {
 	out := &bodyCopyWriter{writer: w}
 	if isPlaybackBody(r, res) {
-		out.firstFlush = http.NewResponseController(w).Flush
+		out.flush = http.NewResponseController(w).Flush
 	}
 	return out
 }
@@ -996,6 +996,7 @@ func (h *Handler) copyResponseBody(w http.ResponseWriter, r *http.Request, res *
 	started := time.Now()
 	reader := &bodyCopyReader{reader: res.Body, started: started, abort: streamAbortFunc(res)}
 	writer := newBodyCopyWriter(w, r, res)
+	defer writer.stopFlush()
 	if r != nil {
 		if abort := reader.abort; abort != nil {
 			// A player that closes its socket cancels the inbound request context,
@@ -1005,10 +1006,7 @@ func (h *Handler) copyResponseBody(w http.ResponseWriter, r *http.Request, res *
 			defer stopWatch()
 		}
 	}
-	hint := int64(0)
-	if res != nil && res.ContentLength > 0 {
-		hint = res.ContentLength
-	}
+	hint := responseContentLength(res)
 	copied, readErr, writeErr := copyStreamPipelinedHint(writer, reader, hint)
 	// io.EOF is how a body normally ends; only a real transport failure is an
 	// error here.
@@ -1093,7 +1091,8 @@ func (r *bodyCopyReader) Read(p []byte) (int, error) {
 
 type bodyCopyWriter struct {
 	writer       io.Writer
-	firstFlush   func() error
+	flush        func() error
+	delayed      *playbackFlush
 	bytes        int64
 	calls        int64
 	blocked      time.Duration
@@ -1103,16 +1102,64 @@ type bodyCopyWriter struct {
 	shortWrite   bool
 }
 
+// Serialize delayed flushes with writes, including when the origin is blocked
+// in Read. Large writes need no mutex until the first timer is scheduled.
+type playbackFlush struct {
+	mu      sync.Mutex
+	flush   func() error
+	timer   *time.Timer
+	pending bool
+	err     error
+}
+
+func (f *playbackFlush) fire() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pending {
+		f.pending = false
+		if err := f.flush(); !errors.Is(err, http.ErrNotSupported) {
+			f.err = err
+		}
+	}
+}
+
+func (w *bodyCopyWriter) stopFlush() {
+	if f := w.delayed; f != nil {
+		f.mu.Lock()
+		f.pending = false
+		f.timer.Stop()
+		f.mu.Unlock()
+	}
+}
+
 func (w *bodyCopyWriter) Write(p []byte) (int, error) {
 	started := time.Now()
-	n, err := w.writer.Write(p)
-	// A small initial read can otherwise sit in net/http until the origin
-	// produces another chunk. Flush only once per response, never per packet.
-	if w.firstFlush != nil && err == nil && n > 0 && n == len(p) {
-		if flushErr := w.firstFlush(); !errors.Is(flushErr, http.ErrNotSupported) {
-			err = flushErr
+	if f := w.delayed; f != nil {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.err != nil {
+			w.lastErr = f.err
+			return 0, f.err
 		}
-		w.firstFlush = nil
+	}
+	n, err := w.writer.Write(p)
+	if w.flush != nil && err == nil && n > 0 && n == len(p) {
+		if w.bytes == 0 {
+			if flushErr := w.flush(); errors.Is(flushErr, http.ErrNotSupported) {
+				w.flush = nil
+			} else {
+				err = flushErr
+			}
+		} else if n <= 4096 {
+			const delay = 20 * time.Millisecond
+			if w.delayed == nil {
+				w.delayed = &playbackFlush{flush: w.flush, pending: true}
+				w.delayed.timer = time.AfterFunc(delay, w.delayed.fire)
+			} else if !w.delayed.pending {
+				w.delayed.pending = true
+				w.delayed.timer.Reset(delay)
+			}
+		}
 	}
 	finished := time.Now()
 	w.calls++

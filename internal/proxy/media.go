@@ -372,13 +372,15 @@ func (h *Handler) handleMediaProxy(ctx context.Context, r *http.Request, node st
 	finalRes := res
 	if isPlaybackAPI && shouldRewriteHLS(r, res, headers, targetURL) {
 		prefix := routePrefix(parsed.Name, node.Secret)
-		deleteHeaders(headers, "ETag", "Content-Digest", "Digest", "Repr-Digest", "Accept-Ranges")
+		deleteHeaders(headers, "ETag", "Content-Digest", "Digest", "Repr-Digest", "Accept-Ranges", "Content-Range")
 		finalRes, err = rewriteProxyResponseBody(res, headers, func(raw []byte) []byte {
 			return rewriteHLS(raw, prefix, node)
 		})
 		if err != nil {
 			return nil, err
 		}
+		// The upstream byte offsets no longer describe the rewritten list.
+		finalRes.StatusCode, finalRes.Status = http.StatusOK, "200 OK"
 	} else if out, ok, err := h.rewriteMediaSourceResponse(ctx, r, res, headers, node, parsed, targetURL, targetURL, hClean); err != nil {
 		return nil, err
 	} else if ok {

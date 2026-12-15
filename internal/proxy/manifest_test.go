@@ -89,7 +89,9 @@ func TestHLSResponseSelection(t *testing.T) {
 	}{
 		{"GET", 200, "", "audio/x-mpegurl; charset=utf-8", true},
 		{"GET", 200, "", "application/dash+xml", false},
-		{"GET", 200, "bytes=0-", "application/x-mpegurl", false},
+		{"GET", 200, "bytes=0-", "application/x-mpegurl", true},
+		{"GET", 200, "bytes=0-10", "application/x-mpegurl", false},
+		{"GET", 206, "bytes=0-", "application/x-mpegurl", false},
 		{"HEAD", 200, "", "application/x-mpegurl", false},
 		{"GET", 206, "", "application/x-mpegurl", false},
 	} {
