@@ -37,7 +37,7 @@ func shouldRewriteHLS(r *http.Request, res *http.Response, headers http.Header, 
 
 var hlsURIAttribute = regexp.MustCompile(`[:,][ \t]*URI="[^"]*"`)
 
-func rewriteHLS(raw []byte, prefix string, node storage.Node) []byte {
+func rewriteHLS(raw []byte, prefix string, node storage.Node, redirected *url.URL) []byte {
 	if !bytes.HasPrefix(raw, []byte("#EXTM3U")) {
 		return raw
 	}
@@ -47,20 +47,28 @@ func rewriteHLS(raw []byte, prefix string, node storage.Node) []byte {
 	}
 	basePath := strings.TrimRight(base.EscapedPath(), "/")
 	rewrite := func(uri string) string {
-		// Relative references already resolve below the proxy route. Keep
-		// external URLs verbatim; never mint a proxy link for a playlist host.
-		if !strings.HasPrefix(uri, "/") && (node.DirectExternal || !httpURLRE.MatchString(uri)) {
+		if uri == "" || strings.HasPrefix(uri, "//") || strings.HasPrefix(uri, "#") {
 			return uri
 		}
-		if strings.HasPrefix(uri, "//") {
-			return uri
+		rooted := strings.HasPrefix(uri, "/")
+		if !rooted && redirected == nil && !httpURLRE.MatchString(uri) {
+			return uri // The player's own base is already correct.
 		}
 		u, err := url.Parse(uri)
-		if err != nil || u.User != nil || (u.IsAbs() && !sameHost(uri, node.Target)) {
+		if err != nil || u.User != nil {
 			return uri
 		}
+		if u.IsAbs() && (node.DirectExternal || !httpURLRE.MatchString(uri) || !sameHost(uri, node.Target)) {
+			return uri
+		}
+		relative := !rooted && !u.IsAbs()
+		if relative {
+			// Use the same base for child playlists, init maps and segments,
+			// including query-only references to the final playlist path.
+			u = redirected.ResolveReference(u)
+		}
 		path := u.EscapedPath()
-		if path == "" || path == prefix || strings.HasPrefix(path, prefix+"/") {
+		if path == "" || (!relative && (path == prefix || strings.HasPrefix(path, prefix+"/"))) {
 			return uri
 		}
 		// resolveTargetURL will add the configured upstream mount back.

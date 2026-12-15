@@ -148,7 +148,14 @@ func (h *Handler) fetchHot(ctx context.Context, client *http.Client, r *http.Req
 		return fetch(out)
 	}
 	rg := out.Get("Range")
-	if hit := h.hotCache.prefix(key, rg); hit != nil {
+	// After a short probe, players often reopen the same offset through EOF.
+	// Shifting that request turns it into a bounded If-Range GET: rotating
+	// redirect URLs require a second trip, and a fast cached prefix can hide
+	// a stalled tail. Keep the player's seek intact. Still populate the cache
+	// for later bounded reads, without allocating a prefix snapshot here.
+	if strings.HasSuffix(rg, "-") && !rangeStartZero(rg) {
+		SetAccessLogField(ctx, "hotCache", "seek-pass")
+	} else if hit := h.hotCache.prefix(key, rg); hit != nil {
 		shifted := out.Clone()
 		next := hit.start + int64(len(hit.data))
 		shifted.Set("Range", fmt.Sprintf("bytes=%d-%d", next, hit.end))

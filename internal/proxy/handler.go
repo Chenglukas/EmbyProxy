@@ -1058,23 +1058,45 @@ func (h *Handler) copyResponseBody(w http.ResponseWriter, r *http.Request, res *
 		})
 	}
 	setBodyCopyFirstReadAccessLogFields(requestContext(r), reader, false)
+	setPlaybackWaitFields(r, res, reader, writer)
 	if ctxErr := requestContextErr(r); err != nil || ctxErr != nil {
 		h.logBodyCopyIssue(r, res, copied, err, ctxErr, time.Since(started), reader, writer)
 	}
 	return stats, err
 }
 
+// firstReadMs may be near zero even when playback runs out of data just
+// after a successful probe. Track individual blocking calls, not time spent
+// waiting for a pipeline buffer. Reuse the timestamps collected for stats.
+const playbackStartupWindow = 4 << 20
+
+func setPlaybackWaitFields(r *http.Request, res *http.Response, reader *bodyCopyReader, writer *bodyCopyWriter) {
+	const slow = 250 * time.Millisecond
+	if (reader.startupWait < slow && writer.startupWait < slow) || !isPlaybackBody(r, res) {
+		return
+	}
+	if reader.startupWait >= slow {
+		SetAccessLogField(r.Context(), "startupReadWaitMs", reader.startupWait.Milliseconds())
+		SetAccessLogField(r.Context(), "startupReadAfterBytes", reader.startupOffset)
+	}
+	if writer.startupWait >= slow {
+		SetAccessLogField(r.Context(), "startupWriteWaitMs", writer.startupWait.Milliseconds())
+	}
+}
+
 type bodyCopyReader struct {
-	reader       io.Reader
-	started      time.Time
-	bytes        int64
-	calls        int64
-	blocked      time.Duration
-	lastDuration time.Duration
-	lastErr      error
-	lastAt       time.Time
-	firstReadAt  time.Time
-	firstReadMs  int64
+	startupWait   time.Duration
+	startupOffset int64
+	reader        io.Reader
+	started       time.Time
+	bytes         int64
+	calls         int64
+	blocked       time.Duration
+	lastDuration  time.Duration
+	lastErr       error
+	lastAt        time.Time
+	firstReadAt   time.Time
+	firstReadMs   int64
 	// abort tears down the upstream request. It is called when the client side
 	// of the copy has failed: the reader goroutine is parked inside
 	// res.Body.Read, and without cancelling that request it would hold its
@@ -1098,6 +1120,9 @@ func (r *bodyCopyReader) Read(p []byte) (int, error) {
 	r.calls++
 	r.lastDuration = finished.Sub(started)
 	r.lastAt = finished
+	if r.bytes < playbackStartupWindow && r.lastDuration > r.startupWait && (n > 0 || errors.Is(err, os.ErrDeadlineExceeded)) {
+		r.startupWait, r.startupOffset = r.lastDuration, r.bytes
+	}
 	if n > 0 {
 		if r.bytes == 0 {
 			r.firstReadAt = finished
@@ -1120,6 +1145,7 @@ type bodyCopyWriter struct {
 	writer       io.Writer
 	flush        func() error
 	delayed      *playbackFlush
+	startupWait  time.Duration
 	bytes        int64
 	calls        int64
 	blocked      time.Duration
@@ -1194,6 +1220,9 @@ func (w *bodyCopyWriter) Write(p []byte) (int, error) {
 	w.lastDuration = finished.Sub(started)
 	w.lastAt = finished
 	if n > 0 {
+		if w.bytes < playbackStartupWindow && w.lastDuration > w.startupWait {
+			w.startupWait = w.lastDuration
+		}
 		w.bytes += int64(n)
 	}
 	if err != nil {

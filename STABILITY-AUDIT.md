@@ -88,7 +88,7 @@ TestSplicePumpMovesBytes / ReportsReadIdle PASS
 
 | 关注点 | 结论 |
 | --- | --- |
-| 上游连接复用 | 按用途复用 transport：普通 API / 跟随重定向 / 图片三类客户端共享一套标准 transport，播放动作、播放流、原始直连、直链播放各自独立；空闲上限按内存预算（低内存档 PerHost 8、常规档 PerHost 64）/ `IdleConnTimeout 90s`，请求期不新建 transport，所有上游 transport 启用 TLS session cache（LRU 64） |
+| 上游连接复用 | 按用途复用 transport：普通 API / 跟随重定向 / 图片三类客户端共享一套标准 transport，播放动作、原始直连各自独立；播放流与 probe 共享一套播放流 transport，智能网盘直链的探测/回退复用播放流 transport（只改重定向策略，不新建 transport）；空闲上限按内存预算（低内存档 PerHost 8、常规档 PerHost 64）/ `IdleConnTimeout 90s`，请求期不新建 transport，所有上游 transport 启用 TLS session cache（LRU 64） |
 | 内存是否泄漏 | `ttlMap` 有硬上限 `maxTTLMapSize = 100_000` + 每 60s 清理（`internal/scheduler`），压测后 `HeapAlloc` 回落到 85 MiB 量级 |
 | 配置读放大 | `store.GetSystemConfig` 有 TTL 缓存，不在每请求打 DB |
 | 客户端中断 | 240 次 abort 后 goroutine 从 7 收敛，`reserved=0/201326592`（缓冲全部归还） |
@@ -303,3 +303,14 @@ go test ./internal/proxy -run 'Geometry|BodyCopy|Transport|TLS' -count=1 -v
 
 - 线上服务器、宿主机内核参数、容器配置与运行中的镜像均未改；本次只是本地代码与文档改动，发布/部署需另行走 release 流程。
 - 未改动路由、配置项、数据库结构与客户端协议。
+
+---
+
+## 附注（2026-12-15）：本报告之后的增量改动
+
+本报告核查范围截至 2026-12-13；此后同一批次还合入了以下改动，操作与验证命令以 README 为准：
+
+- 播放热点缓存（`internal/proxy/hot_cache.go` / `hot_stream.go`，`PROXY_HOT_CACHE_MB`，默认按内存预算自动开启，重启清空，不迁移数据库）与续播/拖动保留原始 `Range`（访问日志 `hotCache=seek-pass`）。
+- 起播与拖动优化：首包立即刷新、≤4 KiB 小包 20 ms 合并刷新、断流续传（`PROXY_RESUME_IDLE_MS`，默认 5 秒、最多 2 次）、访问日志增加 `startupReadWaitMs` / `startupReadAfterBytes` / `startupWriteWaitMs`。
+- HLS 音轨路径与重定向基准修复：代理内部跟随同主机同端口重定向后按最终清单地址解析相对引用（`internal/proxy/manifest.go` 的 `rewriteHLS`）。
+- 智能网盘直链（`directPlay: "smart"`，`internal/proxy/smart_play.go`）、最近播放线路（`play_stats` 的 `route` / `route_ts`，启动自动迁移）与上游超限提示识别（`/_gl_notice/over_limit.mp4`）。

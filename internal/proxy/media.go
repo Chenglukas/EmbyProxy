@@ -406,8 +406,14 @@ func (h *Handler) handleMediaProxy(ctx context.Context, r *http.Request, node st
 	if isPlaybackAPI && shouldRewriteHLS(r, res, headers, targetURL) {
 		prefix := routePrefix(parsed.Name, node.Secret)
 		deleteHeaders(headers, "ETag", "Content-Digest", "Digest", "Repr-Digest", "Accept-Ranges", "Content-Range")
+		// The player sees the requested URL, not the final URL of an upstream
+		// redirect followed by our client. shouldRewriteHLS excludes foreign hosts.
+		var redirected *url.URL
+		if res.Request != nil && res.Request.URL != nil && res.Request.URL.EscapedPath() != targetURL.EscapedPath() {
+			redirected = res.Request.URL
+		}
 		finalRes, err = rewriteProxyResponseBody(res, headers, func(raw []byte) []byte {
-			return rewriteHLS(raw, prefix, node)
+			return rewriteHLS(raw, prefix, node, redirected)
 		})
 		if err != nil {
 			return nil, err

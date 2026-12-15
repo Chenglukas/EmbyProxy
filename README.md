@@ -17,13 +17,14 @@ Emby 反向代理：一个二进制把多个 Emby 节点藏到随机路径后面
 | 上游项目 | [hkfires/EmbyProxy](https://github.com/hkfires/EmbyProxy) —— 上游 README 自称 MIT |
 | 更上游 | [chenhr454/emby---worker](https://github.com/chenhr454/emby---worker) —— 上游是在它基础上重写的 |
 
-**和上游一致的部分**：HTTP 路由、节点路径格式、配置项名称与默认值、数据库表结构、
-管理面板的接口协议。所以上游的节点配置、`data/` 目录、Emby 客户端填法都可以直接沿用，
-本分支不需要额外迁移步骤。
+**和上游一致的部分**：HTTP 路由、节点路径格式、已有配置项名称与默认值、管理面板的接口协议。
+数据库沿用原有表结构，本分支新增的字段在启动时自动增量迁移（见[与上游的差异](#与上游的差异)结尾）。
+所以上游的节点配置、`data/` 目录、Emby 客户端填法都可以直接沿用，本分支不需要额外迁移步骤。
 
-**本分支改了什么**：只动了传输正确性、低内存稳定性、代理性能、持久化边界和容器部署，
+**本分支改了什么**：在传输正确性、低内存稳定性、代理性能、持久化边界和容器部署之外，
+还增加了智能网盘直链、播放线路统计、上游超限提示识别，以及续播/拖动与播放热点缓存优化。
 全部有测试或实测支撑，逐条见 [与上游的差异](#与上游的差异)，完整证据在
-[STABILITY-AUDIT.md](STABILITY-AUDIT.md)。功能上不多不少。
+[STABILITY-AUDIT.md](STABILITY-AUDIT.md)。
 
 > 本工具只做 HTTP 中转，不含任何破解或解密逻辑；请在你自有或获授权的 Emby 服务上使用。
 
@@ -31,6 +32,7 @@ Emby 反向代理：一个二进制把多个 Emby 节点藏到随机路径后面
 
 - [功能](#功能)
 - [与上游的差异](#与上游的差异)
+- [智能网盘直链](#智能网盘直链)
 - [快速开始](#快速开始)
 - [部署方式一：Docker Compose（推荐）](#部署方式一docker-compose推荐)
 - [部署方式二：纯 Docker](#部署方式二纯-docker)
@@ -40,6 +42,7 @@ Emby 反向代理：一个二进制把多个 Emby 节点藏到随机路径后面
 - [数据、备份与迁移](#数据备份与迁移)
 - [播放热点缓存部署与验证](#播放热点缓存部署与验证)
 - [起播或拖动后等待](#起播或拖动后等待)
+- [声音先走，首帧停留一段时间才动](#声音先走首帧停留一段时间才动)
 - [起播有画面但没有声音](#起播有画面但没有声音)
 - [内核参数（带宽上不去的头号原因）](#内核参数带宽上不去的头号原因)
 - [内存预算与低配机器](#内存预算与低配机器)
@@ -60,8 +63,8 @@ Emby 反向代理：一个二进制把多个 Emby 节点藏到随机路径后面
   每条规则可单独启用、留空结束时间表示从开始时间起一直有效、结束早于开始按跨夜处理；
   「立即执行」忽略间隔与时段只跑这一条；「测试账号连通」会分步报告上游连通 / 账号登录 / 媒体库，
   失败时直接给出是哪一步挂了。
-- **播放统计与访问日志**：按用户/节点/客户端统计播放次数与流量；请求日志带
-  `range`、`contentRange`、状态码与耗时；可导出抓包（JSONL）复现问题。
+- **播放统计与访问日志**：按用户/节点/客户端统计播放次数与流量，并按天记录同一节点、客户端的
+  [最近播放线路](#智能网盘直链)；请求日志带 `range`、`contentRange`、状态码与耗时；可导出抓包（JSONL）复现问题。
 - **请求头伪装与访问控制**：全局请求头覆盖、UA/客户端白名单、按节点限速、
   连续失败自动封禁。
 - **Telegram 通知**：节点上下线、保号结果、异常告警、可选每日日报。面板里可直接「验证 Token」
@@ -84,6 +87,11 @@ Emby 反向代理：一个二进制把多个 Emby 节点藏到随机路径后面
 | **持久化边界补齐** | 控制台历史原本只存在内存（重启即空）、管理员会话原本重启即掉。现在历史索引从磁盘恢复，会话表落 `proxy_kv`（只存 token 哈希） | 重启容器后刷新面板：历史还在、不用重新登录 |
 | **CI 双平台 + splice 专项** | 上游 CI 只在 ubuntu 跑；splice 是 Linux 专有路径，必须有独立用例 | `.github/workflows/ci.yml` |
 | **容器加固** | 非 root（uid 10001）、只读根文件系统、`cap_drop: ALL`、`no-new-privileges`、内置 healthcheck、`stop_grace_period: 25s`、日志滚动上限、amd64+arm64 双架构 | 本 README 的部署章节 |
+| **智能网盘直链（115）** | 新增 `directPlay: "smart"` 策略：播放信息里的原片地址与上游跳转先交给代理判断，只有跳到 `115.com` / `anxia.com` / `115cdn.com` 标准端口的媒体地址才 302 给播放器直连；普通外链、HLS/DASH 和上游直接返回的 200/206 仍走代理。该策略会关闭「直连外链」。详见[智能网盘直链](#智能网盘直链) | `go test ./internal/proxy -run SmartPlay -count=1 -v` |
+| **最近播放线路与上游超限提示识别** | 按天记录同一节点、客户端的最近一次媒体线路（`115 网盘直链` / `源站直连` / `VPS 代理中转` / `其他外链直连` / `上游播放受限`）；识别到 `/_gl_notice/over_limit.mp4` 时保留原提示并单独标成「上游播放受限」 | 面板「播放统计 → 最近线路」；`go test ./internal/storage -run 'TestMediaRoutesVisibleWithoutPlaybackStart\|TestPlayStatsKeepLatestMediaRouteAcrossReports' -count=1` |
+| **续播/拖动保留原始 Range** | 播放器探测后又发 `Range: bytes=N-`（N > 0）时保持原始范围，不再拼接热点缓存前缀，避免短时换签导致整段重下；后续有界请求仍可复用已缓存数据，访问日志标 `hotCache=seek-pass` | `go test ./internal/proxy -run 'Playback\|HotCache' -count=1` |
+| **HLS 重定向后的相对地址解析** | 代理内部跟随同主机、同端口的重定向后，按最终清单地址解析子清单、`#EXT-X-MAP` 初始化段和分片的相对引用，避免播放器仍向旧目录请求而 404 | `go test ./internal/proxy -run 'HLS' -count=1` |
+| **起播等待诊断字段** | 普通媒体转发把前 4 MiB 内 ≥250 ms 的最长单次读取或写入等待写进访问日志：`startupReadWaitMs`、`startupReadAfterBytes`、`startupWriteWaitMs`；配合已有的 `streamResumeAttempts` 区分「首包快、随后停顿」 | 访问日志，见[起播或拖动后等待](#起播或拖动后等待) |
 
 升级时自动为 `play_stats` 增加 `route` 和 `route_ts` 字段，旧记录显示「未记录」。已有节点的播放策略保持原样。
 
@@ -406,7 +414,8 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 | `PROXY_DEBUG_COPY` | 打印每次拷贝的读写阻塞耗时 |
 | `PROXY_DRAIN_UPSTREAM` | 额外把上游剩余字节读完再关，用于对比验证 |
 | `PROXY_SPLICE_TRACE` / `PROXY_SPLICE_IDLE` / `PROXY_SPLICE_PIPE_KB` | splice 每流诊断行 / 空闲阈值 / 管道大小 |
-| `PROXY_SOAK` | 长跑压测开关（测试用） |
+| `PROXY_SYNTH_WRITE` | 不读上游正文，按同样体量向客户端写合成数据（512 MiB），单独测量客户端写路径 |
+| `EMBYPROXY_SOAK` | 长跑混合流量压测的时长（Go duration 写法，如 `30s`；测试用，默认 12s） |
 
 ## 数据、备份与迁移
 
@@ -458,6 +467,7 @@ docker compose logs --tail=50 app
 - **默认开启**：1 GiB 环境默认 16 MiB，按需分配 64 KiB 数据页，按最近使用顺序淘汰，5 分钟未访问的页过期。每个实例独立，重启清空；无需迁移数据库或挂载新目录。索引另占少量内存，命中时的临时副本计入流式拷贝预算。
 - **调整或关闭**：在 `.env` 写 `PROXY_HOT_CACHE_MB=16` 或 `PROXY_HOT_CACHE_MB=0`。本地镜像重新执行上面的 `up` 命令，正式镜像执行 `docker compose up -d --force-recreate app`。只执行 `restart` 不会更新容器环境变量。纯 Docker 用 `-e PROXY_HOT_CACHE_MB=16` 重建，二进制启动前设置同名环境变量。
 - **适用范围**：普通反代原片流按实际读取缓存头部 4 MiB、尾部 2 MiB 和中段请求起点后最多 1 MiB，未读部分不预取。只对单段 Range GET 复用连续前缀，每次最多 4 MiB。请求路径、节点、最终目标、IP、身份、查询串或请求头变化都可能导致未命中。直连 302、HLS 清单、条件请求、多段 Range、弱或缺失 ETag、压缩响应及上游 `private` / `no-store` 等情况跳过复用。
+- **续播与拖动**：对 `Range: bytes=N-`（N > 0，从指定位置读到末尾）保留播放器给出的原始范围，不拼接探测请求留下的缓存前缀，避免短时换签导致重复回源。可缓存的响应仍会为后续指定结束位置的请求填充数据。代价是可能重新下载一段已探测过的内容。`bytes=0-`、有结束位置的范围和尾部探测仍按原规则复用。
 - **校验与收益**：命中时用 `If-Range` 请求余下部分，完整命中也向上游取最后 1 字节。核对 `206`、强 ETag、最终 URL、总大小与区间后才发送缓存。版本或区间不一致时按原请求重取；鉴权失败直接走原错误处理。节省重复下载量，仍有一次上游往返。若上游频繁换签或不兼容 `If-Range`，可关闭对比。
 
 验证时，用同一个有效播放地址和身份连续请求两次，避免将带密钥的 URL 贴进公开日志。下面的 `PLAY_URL` 需在本机预先设置为带有效鉴权的代理地址：
@@ -469,7 +479,7 @@ done
 docker compose logs --tail=100 app | grep hotCache
 ```
 
-支持 Range 且足够大的文件，两次均应看到 `206` 和 `131072` 字节。开启访问日志后查 `hotCache=miss`（未命中）、`hit`（命中）、`fallback`（按原范围重取）或 `bypass`（跳过），`hotCacheBytes` 表示选用的缓存前缀长度。关闭缓存或请求未进入候选路径时可能没有该字段。
+支持 Range 且足够大的文件，两次均应看到 `206` 和 `131072` 字节。开启访问日志后查 `hotCache=miss`（未命中）、`hit`（命中）、`fallback`（按原范围重取）、`seek-pass`（非零起点读到末尾，保留原始请求）或 `bypass`（跳过），`hotCacheBytes` 表示选用的缓存前缀长度。关闭缓存或请求未进入候选路径时可能没有该字段。
 
 ## 起播或拖动后等待
 
@@ -486,9 +496,18 @@ docker compose logs --tail=100 app | grep hotCache
 
 - 非零起点的 `Range` 通常应返回 `206`，`Content-Range` 起点应与请求一致。若返回 `200`，检查上游是否忽略范围或 `If-Range` 校验是否失效。
 - `responseReadyMs` 高：检查线路、建连、重定向和上游处理。`firstReadMs` 高：响应已就绪，但代理读到首批正文较晚。两者都不是客户端首帧时间。
-- 两项都低时，对比入口缓冲、实际下载速度与影片码率，再检查客户端预读、关键帧间隔和转码分片耗时。若返回 `302` 由客户端直连，视频传输耗时应在最终地址测量。
+- 首包快但随后停顿：普通媒体转发会在请求结束时把前 4 MiB 内 ≥250 ms 的最长单次读取或写入等待记入访问日志。`startupReadWaitMs` 和 `startupReadAfterBytes` 表示读取等待时长和此前读到的字节数（相对本次响应）；`startupWriteWaitMs` 表示写给下游的等待时长。若出现 `streamResumeAttempts`，同时检查是否发生断流续传。这些字段不统计解码、多个短延迟相加或后续 4 MiB 以外的等待。
+- 对比 Flow TV 等播放器的偶发续播停顿时，固定影片、音轨、续播点和节点，重复多次，记录发生时间和播放模式。若返回 `302` 由客户端直连，视频传输耗时应在最终地址测量；代理只看到跳转。分享日志时仅摘取状态码、范围、缓存和耗时字段，省略完整 URL、IP 和身份信息。
 
 回归测试：`go test ./internal/proxy -run 'TestPlayback|TestHLS|TestSplice' -count=1 -v`。复制微基准：`go test ./internal/proxy -run '^$' -bench BenchmarkPlaybackDelivery -benchmem`，该指标不含网络及解码耗时。
+
+## 声音先走，首帧停留一段时间才动
+
+先用同一播放器、同一音轨分别从头播放和从问题位置续播，记录 Emby 播放信息中的直放、重新封装或视频转码模式。
+
+- **只在代理下出现且使用 HLS**：对照音轨和视频的子清单、初始化段（`#EXT-X-MAP`）与首个分片是否成功。代理内部跟随同主机、同端口的重定向后，会按最终清单地址解析相对引用；检查后续请求是否仍发往旧目录并返回 `404`。这和播放器自己收到 `302` 去直连是两种情况。
+- **直连也出现，特别是续播或拖动后**：如果从非关键帧位置开始复制压缩流，音频可能先开始，而第一个可解码画面的显示时间还在后面。播放器提前显示它时就会像定格一样。可对比原片直放与临时强制视频转码（确认不是只转音频），或切换播放器的精确定位选项。仅对照同一播放起点生成的实际流，整部原片的起始时间不能代表续播结果。
+- **核对时间戳**：对本地保存的自包含起播样片执行 `ffprobe -v error -show_entries stream=index,codec_type,start_time -of csv sample.mp4`。若选中视频轨比音轨晚约等于定格时长，再核对首帧显示时间。代理不会移动媒体时间戳或丢弃开头的声音。
 
 ## 起播有画面但没有声音
 
@@ -595,7 +614,8 @@ docker compose logs | grep -E 'memoryBudgetResolved|socketBufferTuned'
 的小响应会按长度收缩到 512 KiB、256 KiB、128 KiB、64 KiB，≤64 KiB 直接直拷。预算不足时
 继续降低块数与块大小，最终走 64 KiB 直拷——所以低配机器上的表现是"吞吐略降"或"小响应少占内存"，
 不是"直接 OOM"。播放动作、播放流、原始直连各自使用独立 transport；普通 API、图片和
-跟随重定向共享一套标准 transport（空闲连接上限按每个 transport 单独计算）。
+跟随重定向共享一套标准 transport（空闲连接上限按每个 transport 单独计算）。智能网盘直链的
+探测与回退复用播放流 transport，只改变重定向策略（遇到符合条件的 115 目标直接返回 302，不下载网盘内容）。
 
 想验证选档是否正确：
 
@@ -650,6 +670,9 @@ go test ./...                                   # 约 60s，含 SQLite 与代理
 
 # Linux 专有：splice 零拷贝泵的字节级回归 + 压力用例
 PROXY_SPLICE=on go test ./internal/proxy -run 'Splice|Stress' -v
+
+# 可选：用本地带音轨的 MP4 样片跑热点缓存音频用例（未设置时该用例自动跳过）
+PROXY_TEST_AUDIO_FILE=/path/to/sample.mp4 go test ./internal/proxy -run TestHotCacheAudioSample -v
 ```
 
 CI（`.github/workflows/ci.yml`）在 ubuntu 与 windows 上各跑一遍 `vet/build/test`，

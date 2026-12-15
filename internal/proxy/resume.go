@@ -262,6 +262,7 @@ func (h *Handler) copyResponseBodyWithResume(w http.ResponseWriter, r *http.Requ
 		})
 	}
 	setBodyCopyFirstReadAccessLogFields(requestContext(r), reader, false)
+	setPlaybackWaitFields(r, res, reader, writer)
 	setStreamResumeAccessLogFields(requestContext(r), progress)
 	if readErr != nil || requestContextErr(r) != nil {
 		h.logBodyCopyIssue(r, res, writer.bytes, readErr, requestContextErr(r), time.Since(started), reader, writer)

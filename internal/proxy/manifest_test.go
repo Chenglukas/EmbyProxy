@@ -63,6 +63,58 @@ func TestHLSAudioThroughHandler(t *testing.T) {
 	}
 }
 
+func TestHLSFollowedRedirectResolvesVideoAlongsideAudio(t *testing.T) {
+	const seek = "?StartTimeTicks=7500000&PlaySessionId=a%2Bb"
+	const master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",URI=\"/mount/Audio/1/list.m3u8?AudioStreamIndex=2\"\n#EXT-X-STREAM-INF:BANDWIDTH=123,AUDIO=\"a\"\nvideo.m3u8" + seek + "\n"
+	const timing = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:42\n#EXT-X-DISCONTINUITY\n"
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.RequestURI() {
+		case "/mount/Videos/1/master.m3u8":
+			http.Redirect(w, r, "/mount/Videos/1/hls1/start/list.m3u8", http.StatusFound)
+		case "/mount/Videos/1/hls1/start/list.m3u8":
+			_, _ = w.Write([]byte(master))
+		case "/mount/Videos/1/hls1/start/video.m3u8" + seek:
+			http.Redirect(w, r, "../v/index.m3u8"+seek, http.StatusTemporaryRedirect)
+		case "/mount/Videos/1/hls1/v/index.m3u8" + seek:
+			_, _ = w.Write([]byte(timing + "#EXT-X-MAP:URI=\"../init.mp4\"\n#EXTINF:2,\n42.m4s" + seek + "\n#EXTINF:2,\n?part=43\n"))
+		case "/mount/Videos/1/hls1/init.mp4", "/mount/Videos/1/hls1/v/42.m4s" + seek, "/mount/Videos/1/hls1/v/index.m3u8?part=43":
+			_, _ = w.Write([]byte("ok"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer origin.Close()
+	h := newLowMemEnv(t, origin.URL+"/mount")
+	defer h.CloseAllIdleConnections()
+	get := func(uri string) string {
+		t.Helper()
+		r := httptest.NewRequest("GET", "http://proxy.example"+uri, nil)
+		r.Header.Set("Range", "bytes=0-")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("%s: %d", uri, w.Code)
+		}
+		return w.Body.String()
+	}
+	const root = "/lowmem/Videos/1/hls1/"
+	video := root + "start/video.m3u8" + seek
+	want := strings.Replace(strings.Replace(master, "/mount/Audio/", "/lowmem/Audio/", 1), "video.m3u8"+seek, video, 1)
+	if got := get("/lowmem/Videos/1/master.m3u8"); got != want {
+		t.Fatalf("master: %q; want %q", got, want)
+	}
+	init, first, second := root+"init.mp4", root+"v/42.m4s"+seek, root+"v/index.m3u8?part=43"
+	want = timing + "#EXT-X-MAP:URI=\"" + init + "\"\n#EXTINF:2,\n" + first + "\n#EXTINF:2,\n" + second + "\n"
+	if got := get(video); got != want {
+		t.Fatalf("video: %q; want %q", got, want)
+	}
+	for _, uri := range []string{init, first, second} {
+		if got := get(uri); got != "ok" {
+			t.Fatalf("%s: %q", uri, got)
+		}
+	}
+}
+
 func TestHLSReferences(t *testing.T) {
 	const untouched = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://cdn.example/key?x=1\"\n" +
 		"//cdn.example/a.ts\n../video.ts\n/node/secret/ready.ts\n# /comment.ts\n"
@@ -72,10 +124,22 @@ func TestHLSReferences(t *testing.T) {
 	const common = untouched + "#EXT-X-MAP:URI=\"/node/secret/init.mp4\"\n/node/secret/part.m4s\n"
 	for direct, want := range map[bool]string{false: common + "/node/secret/a%20b.ts?z=%2B&a=2#part", true: common + absolute} {
 		node := storage.Node{Target: upstream, DirectExternal: direct}
-		got := rewriteHLS([]byte(input), "/node/secret", node)
-		if string(got) != want || string(rewriteHLS(got, "/node/secret", node)) != want {
+		got := rewriteHLS([]byte(input), "/node/secret", node, nil)
+		if string(got) != want || string(rewriteHLS(got, "/node/secret", node, nil)) != want {
 			t.Errorf("DirectExternal=%v: got %q, want %q", direct, got, want)
 		}
+	}
+}
+
+func TestHLSRedirectKeepsExternalAndOpaqueURIs(t *testing.T) {
+	final := httptest.NewRequest("GET", "https://upstream.example/live/v/list.m3u8?notInherited=1", nil).URL
+	node := storage.Node{Target: "https://upstream.example"}
+	const keep = "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://asset/key\"\n//cdn.example/1.ts\nhttps://cdn.example/2.ts\n"
+	const audio = `#EXT-X-MEDIA:TYPE=AUDIO,URI="../audio/list.m3u8?AudioStreamIndex=2"`
+	const want = keep + `#EXT-X-MEDIA:TYPE=AUDIO,URI="/node/secret/live/audio/list.m3u8?AudioStreamIndex=2"`
+	got := rewriteHLS([]byte(keep+audio), "/node/secret", node, final)
+	if string(got) != want {
+		t.Fatalf("redirected: %q; want %q", got, want)
 	}
 }
 
