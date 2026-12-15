@@ -198,7 +198,14 @@ func (h *Handler) handleAuth(w http.ResponseWriter, r *http.Request, path string
 	case r.Method == http.MethodGet && path == "/admin/auth/status":
 		res := h.checker.Check(r)
 		if !res.OK {
-			writeJSON(w, res.Status, map[string]any{"ok": false, "authenticated": false, "error": res.Error})
+			// A status probe is not a protected resource: answer "not logged in"
+			// with HTTP 200 so an anonymous page load does not log a 401 noise
+			// error in the browser console. Real API calls still return 401.
+			code := res.Status
+			if code == http.StatusUnauthorized {
+				code = http.StatusOK
+			}
+			writeJSON(w, code, map[string]any{"ok": false, "authenticated": false, "error": res.Error})
 			return
 		}
 		status, err := h.checker.TwoFactorStatus(r.Context())

@@ -1013,7 +1013,8 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
 .twofactor-body { display: flex; gap: 16px; align-items: center; }
 .twofactor-qr { width: 152px; height: 152px; border: 1px solid var(--line); border-radius: var(--r-sm); padding: 6px; background: #fff; }
 .twofactor-qr img { width: 100%; height: 100%; display: block; }
-.twofactor-icon { font-size: 12px; color: var(--ink-3); }
+.twofactor-icon { flex: 0 0 42px; width: 42px; height: 42px; display: inline-flex; align-items: center; justify-content: center; color: var(--accent); }
+.twofactor-icon svg { width: 30px; height: 30px; display: block; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .twofactor-note { font-size: 11.5px; color: var(--ink-3); }
 .twofactor-body .form-group { flex: 1; }
 
@@ -1259,6 +1260,20 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
 .node-table th:nth-child(6), .node-table td:nth-child(6) { width: 150px; }
 .node-table th:nth-child(7), .node-table td:nth-child(7) { width: 78px; }
 .node-table th:nth-child(8), .node-table td:nth-child(8) { width: 118px; }
+
+/* table guards: fixed columns keep their own box; long content ellipsizes or
+   scrolls horizontally inside .table-scroll instead of bleeding into the next column */
+.table-scroll { width: 100%; min-width: 0; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.node-table { min-width: 1020px; }
+#statsTable { min-width: 1080px; }
+.rules-table { min-width: 1120px; }
+.node-table tbody td, #statsTable tbody td, .rules-table tbody td {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rules-table td.mono, .rules-table .identity { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.rules-table .identity strong, .rules-table .identity small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* ── mobile / narrow-screen adaptation (appended so it wins by source order) ── */
 .mobile-nav { display: none; position: fixed; left: 0; right: 0; bottom: 0; z-index: 55;
   padding-bottom: calc(4px + env(safe-area-inset-bottom));
@@ -1317,7 +1332,7 @@ body.modal-open { overflow: hidden; }
   .status-strip { flex: none; gap: 0; }
   .status-cell { padding: 0 8px; gap: 4px; }
   .status-cell b { font-size: 13px; }
-  .status-strip .status-cell:last-child { padding: 0 0 0 8px; }
+  .status-strip > .status-cell:last-child { padding: 0 0 0 8px; }
   #topRefresh { min-height: 44px; padding: 0 10px; }
 
   /* touch primitives: 44px targets, 16px fields (no iOS focus zoom) */
@@ -1381,11 +1396,13 @@ body.modal-open { overflow: hidden; }
   .node-table tbody tr.route-row.selected { background: var(--surface-2, #f5f4f1); }
   .node-table tbody tr.table-empty-row, .data-table tbody tr.table-empty-row { display: block; padding: 0; border: 0; box-shadow: none; background: none; }
   .node-table tbody tr.table-empty-row td, .data-table tbody tr.table-empty-row td { display: block; width: 100% !important; max-width: none !important; height: auto !important; padding: 0; text-align: center; }
+  .table-scroll { overflow: visible; }
+  .node-table, #statsTable, .rules-table { min-width: 0; }
   .node-table tbody tr.route-row > td, .data-table tbody tr > td {
     display: flex; flex-direction: column; align-items: flex-start; justify-content: flex-start;
     gap: 4px; width: auto !important; min-width: 0; max-width: none !important; height: auto !important;
     padding: 8px 0; border: 0; border-bottom: 1px solid var(--line-soft);
-    text-align: left; white-space: normal; overflow-wrap: anywhere; line-height: 1.5;
+    text-align: left; white-space: normal; overflow-wrap: anywhere; line-height: 1.5; overflow: visible;
   }
   .node-table tbody tr.route-row > td:last-child, .data-table tbody tr > td:last-child { border-bottom: 0; }
   .node-table td::before, .data-table tbody td[data-label]::before {
@@ -1533,6 +1550,7 @@ body.modal-open { overflow: hidden; }
   .input-with-action input { flex: 1 1 120px; }
   .input-with-action .btn { flex: 1 1 auto; min-height: 44px; padding: 0 10px; }
   .twofactor-body { flex-direction: column; align-items: stretch; gap: 12px; }
+  .twofactor-icon { align-self: flex-start; }
   .twofactor-body [id*="QRCode"], .twofactor-body img { margin-left: auto; margin-right: auto; }
   .twofactor-qr { display: block; margin: 16px auto 0; max-width: 180px; }
   .sheet .twofactor-note { padding: 10px 16px; line-height: 1.6; }
@@ -1683,6 +1701,7 @@ body.modal-open { overflow: hidden; }
               </div>
             </div>
 
+            <div class="table-scroll">
             <table class="node-table" id="nodesTable">
               <thead>
                 <tr>
@@ -1698,6 +1717,7 @@ body.modal-open { overflow: hidden; }
               </thead>
               <tbody id="nodesGrid"></tbody>
             </table>
+            </div>
           </div>
 
           <aside class="context-panel">
@@ -1735,7 +1755,7 @@ body.modal-open { overflow: hidden; }
             </div>
           </div>
           <div class="stats-grid" id="statsCards"></div>
-          <div class="data-table">
+          <div class="data-table table-scroll">
             <table id="statsTable">
               <thead><tr>
                 <th data-stats-sort="day" aria-sort="none"><button type="button" class="stats-sort-button" onclick="setStatsSort('day')"><span>日期</span><span class="stats-sort-indicator" aria-hidden="true"></span></button></th>
@@ -1761,6 +1781,7 @@ body.modal-open { overflow: hidden; }
               
             </div>
           </div>
+          <div class="table-scroll">
           <table class="data-table rules-table">
             <thead><tr>
               <th style="width:120px">节点</th>
@@ -1775,6 +1796,7 @@ body.modal-open { overflow: hidden; }
             </tr></thead>
             <tbody id="rulesBody"></tbody>
           </table>
+          </div>
         </section>
 
         <section id="tabLogs" class="deck logs-deck" style="display:none">
@@ -2935,7 +2957,11 @@ async function refreshAuthStatus(showToast = false) {
   const generation = authGeneration;
   const r = await authFetch('/admin/auth/status');
   if (generation !== authGeneration) return false;
-  if (!r.ok) {
+  if (!r.ok || r.authenticated === false) {
+    if (r._status === 200 && r.authenticated === false) {
+      handleSessionAuthFailure({ _status: 401, error: r.error || 'UNAUTHORIZED' }, generation);
+      return false;
+    }
     if (handleSessionAuthFailure(r, generation)) return false;
     else if (showToast) toast('读取 2FA 状态失败: ' + authErrorMessage(r.error), 'err');
     return false;

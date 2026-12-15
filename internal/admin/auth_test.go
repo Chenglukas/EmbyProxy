@@ -57,7 +57,7 @@ func TestAuthRoutesLoginStatusAndLogout(t *testing.T) {
 	statusReq.AddCookie(cookies[0])
 	statusRec = httptest.NewRecorder()
 	handler.ServeHTTP(statusRec, statusReq)
-	if statusRec.Code != http.StatusUnauthorized {
+	if statusRec.Code != http.StatusOK || !strings.Contains(statusRec.Body.String(), `"authenticated":false`) {
 		t.Fatalf("status after logout = %d body=%s", statusRec.Code, statusRec.Body.String())
 	}
 }
