@@ -41,11 +41,13 @@ type Node struct {
 
 // Direct play policies. "proxy" keeps the historical behaviour, "auto" answers
 // the client's own direct-play request with a redirect to the upstream server,
-// and "redirect" redirects every streaming media request.
+// "redirect" redirects every streaming media request, and "smart" chooses
+// a route per request.
 const (
 	DirectPlayProxy    = "proxy"
 	DirectPlayAuto     = "auto"
 	DirectPlayRedirect = "redirect"
+	DirectPlaySmart    = "smart"
 )
 
 // KeepaliveRule is one recurring action that keeps the upstream account alive.
@@ -320,6 +322,7 @@ type PlayStat struct {
 	Day            string `json:"day"`
 	Node           string `json:"node"`
 	Client         string `json:"client"`
+	Route          string `json:"route"` // Last observed media route for this daily aggregate.
 	Plays          int64  `json:"plays"`
 	PlaybackMillis int64  `json:"playbackMillis"`
 	Bytes          int64  `json:"bytes"`

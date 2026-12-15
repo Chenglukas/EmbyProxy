@@ -724,6 +724,9 @@ func (h *Handler) handleOneTarget(ctx context.Context, r *http.Request, node sto
 	if err != nil {
 		return nil, err
 	}
+	if node.DirectPlay == storage.DirectPlaySmart {
+		node.DirectExternal = false
+	}
 	// Resolve before raw-link sanitization or any outbound rewriting. Invalid
 	// source queries must not disappear during routing and bypass validation.
 	snap, err := requestIdentity(h.ids, r, node)
@@ -762,13 +765,26 @@ func (h *Handler) handleOneTarget(ctx context.Context, r *http.Request, node sto
 			rawPath = "/"
 		}
 	}
-	if rawPath == "/__raw__" || strings.HasPrefix(rawPath, "/__raw__/") {
-		selfPrefix := routePrefix(parsed.Name, node.Secret)
-		raw, rawLinkTrusted := h.signedRawURLFromQuery(r, selfPrefix)
+	cloudLink := rawPath == cloudLinkPath
+	if cloudLink || rawPath == "/__raw__" || strings.HasPrefix(rawPath, "/__raw__/") {
+		scope := routePrefix(parsed.Name, node.Secret)
+		if cloudLink {
+			scope += cloudLinkPath
+		}
+		raw, rawLinkTrusted := h.signedRawURLFromQuery(r, scope)
 		if raw == "" && strings.HasPrefix(rawPath, "/__raw__/") {
 			raw = strings.TrimPrefix(rawPath, "/__raw__/")
 		}
 		u, err := url.Parse(raw)
+		if cloudLink {
+			if !rawLinkTrusted || err != nil || !cloud115Target(u) || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
+				return textResponse(http.StatusGone, "Invalid or expired media link", nil), nil
+			}
+			if node.DirectPlay == storage.DirectPlaySmart {
+				return h.cloudRedirect(ctx, r, node, u, env, "media-source"), nil
+			}
+			// Reused PlaybackInfo after switching back to proxy follows the raw path.
+		}
 		if err != nil || u.Scheme == "" || u.Host == "" {
 			capture.SetMeta(r, map[string]any{"mode": "proxy", "node": parsed.Name, "secret": node.Secret, "stage": "raw-bad-url"})
 			return textResponse(http.StatusBadRequest, "Bad raw url", nil), nil
@@ -783,7 +799,15 @@ func (h *Handler) handleOneTarget(ctx context.Context, r *http.Request, node sto
 		}
 		rawRequest := requestWithoutRawLinkSignature(r)
 		capture.SetMeta(r, map[string]any{"mode": "direct", "node": parsed.Name, "secret": node.Secret, "stage": "raw-direct", "targetUrl": u.String()})
-		return h.handleRawDirect(ctx, rawRequest, raw, env, node, body, rawLinkTrusted)
+		out, err := h.handleRawDirect(ctx, rawRequest, raw, env, node, body, rawLinkTrusted)
+		if err == nil && out != nil && rawLinkTrusted && (cloudLink || isDirectStreamingMedia(r, u, out.Header, out.StatusCode)) {
+			h.registerPlayback(r, storage.PlaybackInput{
+				Node: node, RequestIP: clientIP, Headers: r.Header, Status: out.StatusCode, RespHeader: out.Header,
+				IsPlayback: true, Mode: "proxy", Route: streamRoute(out, u), RequestURL: r.URL.Path,
+				Method: r.Method, OccurredAt: playbackRequestOccurredAt(r.Context()),
+			})
+		}
+		return out, err
 	}
 	targetURL := resolveTargetURL(base, forwardPath, r.URL.RawQuery)
 	if h.isSTRM(targetURL.Path) && !strmStreamPathRE.MatchString(targetURL.Path) {
@@ -875,6 +899,9 @@ func (h *Handler) requestBodyForReplay(w http.ResponseWriter, r *http.Request) (
 }
 
 func (h *Handler) registerPlayback(r *http.Request, in storage.PlaybackInput) {
+	if r != nil && in.Route != "" {
+		SetAccessLogField(r.Context(), "playbackRoute", in.Route)
+	}
 	if h == nil || h.store == nil {
 		return
 	}
@@ -1389,6 +1416,10 @@ func (h *Handler) upstreamPoolName(client *http.Client) string {
 	case h.rawDirectClient:
 		return upstreamPoolRawDirect
 	}
+	// Smart playback changes redirect handling but shares the streaming transport.
+	if h.playbackStreamClient != nil && sameRoundTripper(client.Transport, h.playbackStreamClient.Transport) {
+		return upstreamPoolPlaybackStream
+	}
 	if h.rawDirectClient != nil && sameRoundTripper(client.Transport, h.rawDirectClient.Transport) {
 		return upstreamPoolRawDirect
 	}
@@ -1831,6 +1862,9 @@ func withRedirectLocationLogField(res *http.Response, fields map[string]any) map
 	}
 	if fields == nil {
 		fields = map[string]any{}
+	}
+	if u, err := url.Parse(location); err == nil && isCloud115Host(u) {
+		location = u.Scheme + "://" + u.Hostname()
 	}
 	fields["location"] = location
 	return fields

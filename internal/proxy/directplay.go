@@ -37,7 +37,7 @@ var originalPathRE = regexp.MustCompile(`(?i)/(videos|audio)/[^/]+/original(\.[a
 // keep answering direct-play requests with the upstream URL.
 func effectiveDirectPlay(node storage.Node) string {
 	switch node.DirectPlay {
-	case storage.DirectPlayRedirect, storage.DirectPlayAuto, storage.DirectPlayProxy:
+	case storage.DirectPlayRedirect, storage.DirectPlayAuto, storage.DirectPlayProxy, storage.DirectPlaySmart:
 		return node.DirectPlay
 	}
 	return storage.DirectPlayProxy
@@ -77,7 +77,7 @@ func (h *Handler) directPlayRedirect(ctx context.Context, r *http.Request, node 
 		return nil, false
 	}
 	policy := effectiveDirectPlay(node)
-	if policy == storage.DirectPlayProxy {
+	if policy != storage.DirectPlayAuto && policy != storage.DirectPlayRedirect {
 		return nil, false
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -125,7 +125,7 @@ func (h *Handler) directPlayRedirect(ctx context.Context, r *http.Request, node 
 	// The redirect carries no bytes, so there is no traffic to account for; this
 	// row only records that a direct play was handed to the client, and with
 	// which policy.
-	h.registerDirectPlayEvent(r, node, "direct")
+	h.registerDirectPlayEvent(r, node, "origin")
 
 	return &http.Response{
 		StatusCode:    http.StatusFound,

@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -1177,6 +1178,87 @@ func TestGetPlayStatsReturnsLastActivity(t *testing.T) {
 	}
 }
 
+func TestMediaRoutesVisibleWithoutPlaybackStart(t *testing.T) {
+	ctx := context.Background()
+	store := newStatsTestStore(t)
+	for _, tc := range []struct {
+		path, mode, route string
+		status            int
+	}{
+		{"/node/__raw__?id=1", "direct", "cloud115", http.StatusFound},
+		{"/Videos/1/original.mkv", "direct", "origin", http.StatusFound},
+		{"/Videos/1/stream", "proxy", "proxy", http.StatusPartialContent},
+		{"/Videos/1/stream", "proxy", "restricted", http.StatusOK},
+		{"/node/__raw__?id=2", "direct", "external", http.StatusFound},
+	} {
+		in := PlaybackInput{
+			Node: Node{Name: tc.route}, IsPlayback: true, Status: tc.status,
+			RequestURL: tc.path, Method: http.MethodGet, Mode: tc.mode, Route: tc.route,
+		}
+		if err := store.LogPlayback(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := store.GetPlayStats(ctx, 1)
+	if err != nil || len(rows) != 5 {
+		t.Fatalf("GetPlayStats = %+v, %v; want five media-only rows", rows, err)
+	}
+	for _, row := range rows {
+		if row.Route != row.Node || row.Plays != 0 || row.Sessions != 0 || row.Bytes != 0 {
+			t.Fatalf("media-only stat = %+v", row)
+		}
+		data, err := json.Marshal(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(data, &fields); err != nil || fields["route"] != row.Route {
+			t.Fatalf("route missing from JSON %s: %v", data, err)
+		}
+	}
+}
+
+func TestPlayStatsKeepLatestMediaRouteAcrossReports(t *testing.T) {
+	ctx := context.Background()
+	store := newStatsTestStore(t)
+	now := localtime.Now()
+	base := time.Date(now.Year(), now.Month(), now.Day(), 12, 0, 0, 0, now.Location()).UnixMilli()
+	log := func(offset int64, method, path, mode, route string) {
+		t.Helper()
+		if err := store.LogPlayback(ctx, PlaybackInput{
+			Node: Node{Name: "alpha"}, IsPlayback: true, OccurredAt: base + offset,
+			Method: method, RequestURL: path, Mode: mode, Route: route,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	log(0, "GET", "/Videos/1/stream", "proxy", "proxy")
+	log(3000, "POST", "/Sessions/Playing", "proxy", "")
+	log(2000, "GET", "/node/__raw__", "direct", "cloud115")
+	log(1000, "GET", "/Videos/1/original.mkv", "direct", "origin")
+	log(4000, "GET", "/Items/1/PlaybackInfo", "proxy", "proxy")
+	log(5000, "POST", "/Sessions/Playing/Progress", "proxy", "proxy")
+	log(6000, "GET", "/Videos/1/stream", "proxy", "invalid")
+	if err := store.LogPlaybackTraffic(ctx, PlaybackInput{
+		Node: Node{Name: "alpha"}, IsPlayback: true, OccurredAt: base + 7000,
+		Method: "GET", RequestURL: "/Videos/1/stream", Mode: "proxy", OutboundBytes: 42,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := store.GetPlayStats(ctx, 1)
+	if err != nil || len(rows) != 1 || rows[0].Route != "cloud115" || rows[0].LastActivityAt != base+7000 || rows[0].Plays != 1 || rows[0].Sessions != 1 || rows[0].Bytes != 42 {
+		t.Fatalf("unexpected daily stats = %+v, %v", rows, err)
+	}
+	today, err := store.GetTodayStats(ctx)
+	if err != nil || len(today.Today) != 1 || today.Today[0].Route != "cloud115" {
+		t.Fatalf("unexpected today stats = %+v, %v", today, err)
+	}
+	_, proxy, direct, err := store.GetRangeStats(ctx, base, base+60000)
+	if err != nil || proxy != 1 || direct != 0 {
+		t.Fatalf("mode counts = %d proxy, %d direct, %v", proxy, direct, err)
+	}
+}
+
 func TestInitSchemaDoesNotPromoteLegacyPlayStatsBytes(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "legacy.db")
@@ -1245,6 +1327,9 @@ func TestInitSchemaDoesNotPromoteLegacyPlayStatsBytes(t *testing.T) {
 	}
 	if len(stats) != 1 {
 		t.Fatalf("stats len = %d; want 1: %+v", len(stats), stats)
+	}
+	if stats[0].Route != "" || stats[0].Plays != 1 || stats[0].Sessions != 1 {
+		t.Fatalf("unexpected legacy route or counters after migration: %+v", stats[0])
 	}
 	if stats[0].PlaybackMillis != 0 || stats[0].Bytes != 0 || stats[0].OutboundBytes != 0 || stats[0].InboundBytes != 0 {
 		t.Fatalf("migrated stats = playback %d bytes %d inbound %d outbound %d; want 0, 0, 0, 0", stats[0].PlaybackMillis, stats[0].Bytes, stats[0].InboundBytes, stats[0].OutboundBytes)

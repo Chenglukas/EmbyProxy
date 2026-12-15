@@ -31,6 +31,7 @@ type PlaybackInput struct {
 	RespHeader  http.Header
 	IsPlayback  bool
 	Mode        string
+	Route       string // Explicit media route; leave empty for playback API events.
 	RequestURL  string
 	Method      string
 	RequestBody []byte
@@ -237,6 +238,22 @@ func (s *Store) LogPlayback(ctx context.Context, in PlaybackInput) error {
 		return err
 	}
 
+	// Redirects may be the only media event. Record the route independently
+	// of play counts and of later activity from progress or traffic reports.
+	if route := playbackMediaRoute(method, in.RequestURL, in.Route); route != "" {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO play_stats (day, node, client, route, route_ts, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT(day, node, client) DO UPDATE SET
+				route = excluded.route,
+				route_ts = excluded.route_ts,
+				updated_at = MAX(play_stats.updated_at, excluded.updated_at)
+			WHERE excluded.route_ts >= play_stats.route_ts
+		`, day, nodeName, client, route, now, now); err != nil {
+			return err
+		}
+	}
+
 	sessionActivity := method == http.MethodPost && playbackStatusSuccessful(in.Status) && (sessionEvent == "progress" || sessionEvent == "stopped")
 	if countable || sessionActivity {
 		sessKey := playbackSessionKey(nodeName, client, ip, userID, deviceID)
@@ -407,7 +424,7 @@ func (s *Store) GetPlayStats(ctx context.Context, days int) ([]PlayStat, error) 
 	}
 	cutoff := localtime.Now().AddDate(0, 0, -(days - 1)).Format("2006-01-02")
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT day, node, client, plays, playback_ms, bytes, inbound_bytes, outbound_bytes, sessions, errors, updated_at
+		SELECT day, node, client, route, plays, playback_ms, bytes, inbound_bytes, outbound_bytes, sessions, errors, updated_at
 		FROM play_stats WHERE day >= ? ORDER BY day DESC, plays DESC
 	`, cutoff)
 	if err != nil {
@@ -417,7 +434,7 @@ func (s *Store) GetPlayStats(ctx context.Context, days int) ([]PlayStat, error) 
 	out := []PlayStat{}
 	for rows.Next() {
 		var stat PlayStat
-		if err := rows.Scan(&stat.Day, &stat.Node, &stat.Client, &stat.Plays, &stat.PlaybackMillis, &stat.Bytes, &stat.InboundBytes, &stat.OutboundBytes, &stat.Sessions, &stat.Errors, &stat.LastActivityAt); err != nil {
+		if err := rows.Scan(&stat.Day, &stat.Node, &stat.Client, &stat.Route, &stat.Plays, &stat.PlaybackMillis, &stat.Bytes, &stat.InboundBytes, &stat.OutboundBytes, &stat.Sessions, &stat.Errors, &stat.LastActivityAt); err != nil {
 			return nil, err
 		}
 		stat.Bytes = stat.InboundBytes + stat.OutboundBytes
@@ -443,7 +460,7 @@ func (s *Store) GetTodayStats(ctx context.Context) (TodayStats, error) {
 }
 
 func (s *Store) getStatsForDay(ctx context.Context, day string) ([]PlayStat, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT day, node, client, plays, playback_ms, bytes, inbound_bytes, outbound_bytes, sessions, errors FROM play_stats WHERE day = ?`, day)
+	rows, err := s.db.QueryContext(ctx, `SELECT day, node, client, route, plays, playback_ms, bytes, inbound_bytes, outbound_bytes, sessions, errors FROM play_stats WHERE day = ?`, day)
 	if err != nil {
 		return nil, err
 	}
@@ -451,7 +468,7 @@ func (s *Store) getStatsForDay(ctx context.Context, day string) ([]PlayStat, err
 	out := []PlayStat{}
 	for rows.Next() {
 		var stat PlayStat
-		if err := rows.Scan(&stat.Day, &stat.Node, &stat.Client, &stat.Plays, &stat.PlaybackMillis, &stat.Bytes, &stat.InboundBytes, &stat.OutboundBytes, &stat.Sessions, &stat.Errors); err != nil {
+		if err := rows.Scan(&stat.Day, &stat.Node, &stat.Client, &stat.Route, &stat.Plays, &stat.PlaybackMillis, &stat.Bytes, &stat.InboundBytes, &stat.OutboundBytes, &stat.Sessions, &stat.Errors); err != nil {
 			return nil, err
 		}
 		stat.Bytes = stat.InboundBytes + stat.OutboundBytes
@@ -533,8 +550,24 @@ func playbackStatusSuccessful(status int) bool {
 	return status == 0 || (status >= 200 && status < 300)
 }
 
+func playbackMediaRoute(method, raw, route string) string {
+	if route == "" || (method != http.MethodGet && method != http.MethodHead) || !playbackMediaPath(raw) {
+		return ""
+	}
+	route = strings.ToLower(strings.TrimSpace(route))
+	switch route {
+	case "cloud115", "origin", "proxy", "restricted", "external":
+		return route
+	}
+	return ""
+}
+
 func playbackTrafficCountable(method, raw string) bool {
-	if method != http.MethodGet || sessionPlayingEvent(raw) != "" {
+	return method == http.MethodGet && playbackMediaPath(raw)
+}
+
+func playbackMediaPath(raw string) bool {
+	if sessionPlayingEvent(raw) != "" {
 		return false
 	}
 	path := strings.ToLower(parseRequestPath(raw))

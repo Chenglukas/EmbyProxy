@@ -173,6 +173,11 @@ func (h *Handler) handleMediaProxy(ctx context.Context, r *http.Request, node st
 	default:
 		applyIdentityToURL(snap, targetURL, outboundHeaders, node)
 	}
+	smart := node.DirectPlay == storage.DirectPlaySmart
+	if smart {
+		node.DirectExternal = false
+	}
+	smartStream := smart && isPlaybackAPI && !isImageAPI && isStreamingMedia && smartStreamPath(targetURL)
 	probeDirectExternalRedirect := node.DirectExternal && isPlaybackAPI && !isImageAPI && isStreamingMedia
 	hClean := buildCleanProxyHeaders(snap, outboundHeaders, targetURL, node, env, isStreamingMedia)
 	if targetURL.Query().Get("api_key") == "" {
@@ -285,6 +290,8 @@ func (h *Handler) handleMediaProxy(ctx context.Context, r *http.Request, node st
 	capture.SetMeta(r, map[string]any{"mode": "proxy", "node": parsed.Name, "secret": node.Secret, "stage": stage, "targetUrl": targetURL.String(), "outboundHeaders": hClean})
 	var client *http.Client
 	switch {
+	case smartStream:
+		client = smartStreamClient(h.playbackStreamClient)
 	case probeDirectExternalRedirect:
 		client = h.playbackStreamProbeClient
 	case isImageAPI:
@@ -308,6 +315,25 @@ func (h *Handler) handleMediaProxy(ctx context.Context, r *http.Request, node st
 		capture.SetErrorMeta(r, stage, err, map[string]any{"meta": map[string]any{"targetAttemptMs": time.Since(fetchStarted).Milliseconds()}})
 		return nil, err
 	}
+	route := ""
+	if isStreamingMedia && !isImageAPI {
+		route = streamRoute(res, targetURL)
+		if isRedirectStatus(res.StatusCode) && res.Header.Get("Location") != "" {
+			base := targetURL
+			if res.Request != nil && res.Request.URL != nil {
+				base = res.Request.URL
+			}
+			destination, parseErr := base.Parse(res.Header.Get("Location"))
+			if parseErr == nil {
+				if overLimitNotice(destination) {
+					route = "restricted"
+				} else if smartStream && route != "restricted" && cloud115Target(destination) {
+					closeResponseBody(res)
+					return h.cloudRedirect(ctx, r, node, destination, env, "upstream-redirect"), nil
+				}
+			}
+		}
+	}
 	if probeDirectExternalRedirect && isRedirectStatus(res.StatusCode) && res.Header.Get("Location") != "" {
 		base := targetURL
 		if parsedBase, err := url.Parse(node.Target); err == nil && parsedBase.Host != "" {
@@ -325,9 +351,16 @@ func (h *Handler) handleMediaProxy(ctx context.Context, r *http.Request, node st
 		if mode == "direct" {
 			stage = "playback-direct-302"
 			playbackTargetURL = strings.TrimSpace(out.Header.Get("Location"))
+			if route != "restricted" {
+				route = "external"
+				if u, err := url.Parse(playbackTargetURL); err == nil && cloud115Target(u) {
+					route = "cloud115"
+					playbackTargetURL = u.Scheme + "://" + u.Hostname()
+				}
+			}
 		}
 		capture.SetMeta(r, map[string]any{"mode": mode, "stage": stage, "targetUrl": playbackTargetURL})
-		h.registerPlayback(r, storage.PlaybackInput{Node: node, RequestIP: clientIP, Headers: r.Header, Status: out.StatusCode, RespHeader: out.Header, IsPlayback: true, Mode: mode, RequestURL: r.URL.RequestURI(), Method: r.Method, RequestBody: body, OccurredAt: playbackOccurredAt})
+		h.registerPlayback(r, storage.PlaybackInput{Node: node, RequestIP: clientIP, Headers: r.Header, Status: out.StatusCode, RespHeader: out.Header, IsPlayback: true, Mode: mode, Route: route, RequestURL: r.URL.RequestURI(), Method: r.Method, RequestBody: body, OccurredAt: playbackOccurredAt})
 		return out, nil
 	}
 	// A 403 is returned as-is; retries are left to the client.
@@ -392,7 +425,7 @@ func (h *Handler) handleMediaProxy(ctx context.Context, r *http.Request, node st
 	if progressKey != "" && finalRes.StatusCode >= 200 && finalRes.StatusCode < 300 {
 		h.progressThrottle.Set(progressKey, 1, time.Duration(h.cfg.Defaults.ProgressThrottleMS)*time.Millisecond)
 	}
-	h.registerPlayback(r, storage.PlaybackInput{Node: node, RequestIP: clientIP, Headers: r.Header, Status: finalRes.StatusCode, RespHeader: finalRes.Header, IsPlayback: isPlaybackAPI || isStreamingMedia, Mode: "proxy", RequestURL: r.URL.RequestURI(), Method: r.Method, RequestBody: body, OccurredAt: playbackOccurredAt})
+	h.registerPlayback(r, storage.PlaybackInput{Node: node, RequestIP: clientIP, Headers: r.Header, Status: finalRes.StatusCode, RespHeader: finalRes.Header, IsPlayback: isPlaybackAPI || isStreamingMedia, Mode: "proxy", Route: route, RequestURL: r.URL.RequestURI(), Method: r.Method, RequestBody: body, OccurredAt: playbackOccurredAt})
 	if isStreamingMedia && !isImageAPI {
 		markStreamResumeCandidate(finalRes, "playback")
 	}
@@ -530,7 +563,13 @@ func (h *Handler) rewriteMediaSourceResponse(ctx context.Context, r *http.Reques
 	capture.SetMeta(r, map[string]any{"mode": "proxy", "node": parsed.Name, "secret": node.Secret, "stage": stage, "targetUrl": targetURL.String(), "outboundHeaders": currentHeaders})
 	origin := schemeHost(r)
 	out, err := rewriteProxyResponseBody(res, headers, func(raw []byte) []byte {
-		if rewritten, ok := rewriteMediaSourceJSONURLs(raw, origin, selfPrefix, base, false, func(value string) string {
+		if rewritten, ok := rewriteMediaSourceJSONURLs(raw, origin, selfPrefix, base, false, func(value string, direct bool) string {
+			if direct && node.DirectPlay == storage.DirectPlaySmart {
+				if u, err := url.Parse(value); err == nil && cloud115Target(u) {
+					SetAccessLogField(ctx, "cloud115Candidate", true)
+					return h.signedMediaLink(origin, selfPrefix, cloudLinkPath, value)
+				}
+			}
 			return h.signedRawLink(origin, selfPrefix, value)
 		}); ok {
 			return rewritten
@@ -797,7 +836,7 @@ func mediaSourceJSONRewriteStage(path string) string {
 	return ""
 }
 
-func rewriteMediaSourceJSONURLs(raw []byte, origin, selfPrefix string, base *url.URL, directExternal bool, rawLink func(string) string) ([]byte, bool) {
+func rewriteMediaSourceJSONURLs(raw []byte, origin, selfPrefix string, base *url.URL, directExternal bool, rawLink func(string, bool) string) ([]byte, bool) {
 	if len(raw) == 0 || directExternal {
 		return raw, false
 	}
@@ -817,9 +856,12 @@ func rewriteMediaSourceJSONURLs(raw []byte, origin, selfPrefix string, base *url
 		if !ok {
 			continue
 		}
+		headers, valid := item["RequiredHttpHeaders"].(map[string]any)
+		noExtraHeaders := item["RequiredHttpHeaders"] == nil || (valid && len(headers) == 0)
 		for _, key := range []string{"DirectStreamUrl", "TranscodingUrl", "StreamUrl"} {
 			if value, ok := item[key].(string); ok {
-				if rewritten := rewriteMediaSourceURL(value, origin, selfPrefix, base, rawLink); rewritten != value {
+				direct := key != "TranscodingUrl" && noExtraHeaders
+				if rewritten := rewriteMediaSourceURL(value, origin, selfPrefix, base, direct, rawLink); rewritten != value {
 					item[key] = rewritten
 					changed = true
 				}
@@ -836,7 +878,7 @@ func rewriteMediaSourceJSONURLs(raw []byte, origin, selfPrefix string, base *url
 	return out, true
 }
 
-func rewriteMediaSourceURL(raw, origin, selfPrefix string, base *url.URL, rawLink func(string) string) string {
+func rewriteMediaSourceURL(raw, origin, selfPrefix string, base *url.URL, direct bool, rawLink func(string, bool) string) string {
 	value := strings.TrimSpace(raw)
 	if value == "" {
 		return raw
@@ -867,7 +909,7 @@ func rewriteMediaSourceURL(raw, origin, selfPrefix string, base *url.URL, rawLin
 		// resolve a root-relative path against an Emby base URL that already has
 		// a path (/node/emby): a bare "/__raw__" then becomes
 		// "/node/emby/__raw__" and misses the raw route registered on the node.
-		return rawLink(value)
+		return rawLink(value, direct)
 	}
 	return "/__raw__/" + url.QueryEscape(value)
 }

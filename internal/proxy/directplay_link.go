@@ -193,7 +193,7 @@ func (h *Handler) handleDirectPlaySignedLink(ctx context.Context, r *http.Reques
 
 	h.noteDirectPlay(ctx, r, node, parsed, "direct-play-link", location.String())
 	directPlayRedirectTotal.Add(1)
-	h.registerDirectPlayEvent(r, node, "direct")
+	h.registerDirectPlayEvent(r, node, "origin")
 
 	return &http.Response{
 		StatusCode:    http.StatusFound,
@@ -235,9 +235,13 @@ func (h *Handler) noteDirectPlay(ctx context.Context, r *http.Request, node stor
 // stay at zero for direct plays. Without a row at all the panel showed nothing,
 // which read as "direct play is broken". The row is metadata only: no bytes, no
 // duration, mode "direct".
-func (h *Handler) registerDirectPlayEvent(r *http.Request, node storage.Node, mode string) {
+func (h *Handler) registerDirectPlayEvent(r *http.Request, node storage.Node, route string) {
 	if h == nil || h.store == nil || r == nil {
 		return
+	}
+	uri := r.URL.RequestURI()
+	if route == "cloud115" {
+		uri = r.URL.Path
 	}
 	in := storage.PlaybackInput{
 		Node:       node,
@@ -245,10 +249,11 @@ func (h *Handler) registerDirectPlayEvent(r *http.Request, node storage.Node, mo
 		Headers:    r.Header,
 		Status:     http.StatusFound,
 		IsPlayback: true,
-		Mode:       mode,
-		RequestURL: r.URL.RequestURI(),
+		Mode:       "direct",
+		Route:      route,
+		RequestURL: uri,
 		Method:     r.Method,
-		OccurredAt: time.Now().UnixMilli(),
+		OccurredAt: playbackRequestOccurredAt(r.Context()),
 	}
 	h.registerPlayback(r, in)
 }

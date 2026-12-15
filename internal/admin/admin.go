@@ -1762,10 +1762,10 @@ func normalizeDirectPlayMode(value, fallback string) (string, string) {
 		mode = strings.ToLower(strings.TrimSpace(fallback))
 	}
 	switch mode {
-	case storage.DirectPlayProxy, storage.DirectPlayAuto, storage.DirectPlayRedirect:
+	case storage.DirectPlayProxy, storage.DirectPlayAuto, storage.DirectPlayRedirect, storage.DirectPlaySmart:
 		return mode, ""
 	default:
-		return "", "直链策略只能是 proxy/auto/redirect"
+		return "", "直链策略只能是 proxy/auto/redirect/smart"
 	}
 }
 

@@ -468,12 +468,15 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
 #statsTable th:nth-child(1), #statsTable td:nth-child(1) { width: 104px; }
 #statsTable th:nth-child(2), #statsTable td:nth-child(2) { width: 152px; }
 #statsTable th:nth-child(3), #statsTable td:nth-child(3) { width: 136px; }
-#statsTable th:nth-child(4), #statsTable td:nth-child(4) { width: 260px; }
-#statsTable th:nth-child(5), #statsTable td:nth-child(5),
-#statsTable th:nth-child(6), #statsTable td:nth-child(6) { width: 92px; }
-#statsTable th:nth-child(7), #statsTable td:nth-child(7) { width: 108px; }
-#statsTable th:nth-child(8), #statsTable td:nth-child(8),
-#statsTable th:nth-child(9), #statsTable td:nth-child(9) { width: 112px; }
+#statsTable th:nth-child(4), #statsTable td:nth-child(4) { width: 196px; }
+#statsTable th:nth-child(5), #statsTable td:nth-child(5) { width: 164px; }
+#statsTable th:nth-child(6), #statsTable td:nth-child(6),
+#statsTable th:nth-child(7), #statsTable td:nth-child(7) { width: 92px; }
+#statsTable th:nth-child(8), #statsTable td:nth-child(8) { width: 108px; }
+#statsTable th:nth-child(9), #statsTable td:nth-child(9),
+#statsTable th:nth-child(10), #statsTable td:nth-child(10) { width: 112px; }
+.stats-restricted { color: var(--warn); white-space: normal; }
+.stats-restricted small { display: block; font-size: 12px; }
 #statsTable tbody td { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .node-table th:nth-child(1), .node-table td:nth-child(1) { width: 78px; }
 .node-table th:nth-child(2), .node-table td:nth-child(2) { width: 170px; }
@@ -612,7 +615,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
   font-variant-numeric: tabular-nums;
 }
 .badge.dp-proxy { color: var(--ink-3); }
-.badge.dp-auto { color: var(--accent); }
+.badge.dp-auto, .badge.dp-smart { color: var(--accent); }
 .badge.dp-redirect { color: var(--info); }
 .badge.dp-off { color: #b8b3a9; }
 
@@ -922,6 +925,15 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: 
 .segmented label:hover { background: #f6f5f1; }
 .segmented input:checked + span { color: var(--accent); font-weight: 600; }
 .segmented label:has(input:checked) { background: var(--accent-soft); }
+.segmented label:focus-within { outline: 2px solid var(--accent); outline-offset: -2px; }
+#f-directPlayLabel, #f-directPlayHint { font-size: 12px; color: var(--ink-2); }
+#f-directExternal:disabled + label { cursor: not-allowed; }
+button.collapse-section { border: 0; border-bottom: 1px solid var(--line); background: none; font-family: inherit; color: var(--ink-2); }
+@media (max-width: 480px) {
+  .segmented { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .segmented label:nth-child(odd) { border-left: 0; }
+  .segmented label:nth-child(n+3) { border-top: 1px solid var(--line); }
+}
 
 /* config */
 .config-sheet { max-width: 900px; }
@@ -1742,6 +1754,7 @@ body.modal-open { overflow: hidden; }
                 <option value="day">日期</option>
                 <option value="node">Emby 节点</option>
                 <option value="client">客户端</option>
+                <option value="route">最近线路</option>
                 <option value="plays">播放次数</option>
                 <option value="sessions">会话数</option>
                 <option value="playbackMillis">播放时长</option>
@@ -1762,6 +1775,7 @@ body.modal-open { overflow: hidden; }
                 <th data-stats-sort="lastActivityAt" aria-sort="descending"><button type="button" class="stats-sort-button" onclick="setStatsSort('lastActivityAt')"><span>最近活动</span><span class="stats-sort-indicator" aria-hidden="true">▼</span></button></th>
                 <th data-stats-sort="node" aria-sort="none"><button type="button" class="stats-sort-button" onclick="setStatsSort('node')"><span>Emby 节点</span><span class="stats-sort-indicator" aria-hidden="true"></span></button></th>
                 <th data-stats-sort="client" aria-sort="none"><button type="button" class="stats-sort-button" onclick="setStatsSort('client')"><span>客户端</span><span class="stats-sort-indicator" aria-hidden="true"></span></button></th>
+                <th data-stats-sort="route" aria-sort="none"><button type="button" class="stats-sort-button" onclick="setStatsSort('route')"><span>最近线路</span><span class="stats-sort-indicator" aria-hidden="true"></span></button></th>
                 <th data-stats-sort="plays" aria-sort="none"><button type="button" class="stats-sort-button" onclick="setStatsSort('plays')"><span>播放次数</span><span class="stats-sort-indicator" aria-hidden="true"></span></button></th>
                 <th data-stats-sort="sessions" aria-sort="none"><button type="button" class="stats-sort-button" onclick="setStatsSort('sessions')"><span>会话数</span><span class="stats-sort-indicator" aria-hidden="true"></span></button></th>
                 <th data-stats-sort="playbackMillis" aria-sort="none"><button type="button" class="stats-sort-button" onclick="setStatsSort('playbackMillis')"><span>播放时长</span><span class="stats-sort-indicator" aria-hidden="true"></span></button></th>
@@ -1907,20 +1921,21 @@ body.modal-open { overflow: hidden; }
 
       <div class="form-section">播放策略</div>
       <div class="form-full form-group">
-        <label for="f-directPlay">直链播放</label>
-        <div class="segmented" id="f-directPlayGroup" role="radiogroup" aria-label="直链播放策略">
+        <span id="f-directPlayLabel">直链播放</span>
+        <div class="segmented" id="f-directPlayGroup" role="radiogroup" aria-labelledby="f-directPlayLabel" aria-describedby="f-directPlayHint" onchange="syncDirectPlayState()">
           <label><input type="radio" name="directPlay" id="f-directPlay-proxy" value="proxy" checked/><span>全部代理</span></label>
-          <label><input type="radio" name="directPlay" id="f-directPlay-auto" value="auto"/><span>按客户端请求</span></label>
-          <label><input type="radio" name="directPlay" id="f-directPlay-redirect" value="redirect"/><span>一律直连</span></label>
+          <label><input type="radio" name="directPlay" id="f-directPlay-auto" value="auto"/><span>按需直连源站</span></label>
+          <label><input type="radio" name="directPlay" id="f-directPlay-redirect" value="redirect"/><span>始终直连源站</span></label>
+          <label><input type="radio" name="directPlay" id="f-directPlay-smart" value="smart"/><span>智能网盘直链</span></label>
         </div>
-        <div class="form-hint" id="f-directPlayHint">全部代理：所有流量经本机转发，客户端只看到代理地址。<br/>按客户端请求：仅当客户端自己请求直链（Static=true）时 302 到源站，其余仍走代理。<br/>一律直连：流媒体请求全部 302 到源站，代理只管 API，省带宽但暴露上游地址。</div>
+        <div class="form-hint" id="f-directPlayHint" aria-live="polite"></div>
       </div>
 
-      <div class="form-section collapse-section" onclick="toggleSection('advSection',this)">高级访问</div>
+      <button type="button" class="form-section collapse-section" aria-controls="advSection" aria-expanded="true" onclick="toggleSection('advSection',this)">高级访问</button>
       <div id="advSection" class="section-grid">
         <div class="inline-check form-full">
           <input type="checkbox" id="f-directExternal"/>
-          <label for="f-directExternal">直连外链（当播放上游返回 302 时，客户端直连视频流）</label>
+          <label for="f-directExternal">直连外链<span id="f-directExternalHint">（上游返回 302 时，客户端直接访问外链）</span></label>
         </div>
       </div>
 
@@ -2403,9 +2418,10 @@ body.modal-open { overflow: hidden; }
               <div class="form-group">
                 <label for="cfg-directPlayMode">直链播放默认值</label>
                 <select id="cfg-directPlayMode">
-                  <option value="proxy">全部代理（默认）</option>
-                  <option value="auto">按客户端请求（Static=true 才 302）</option>
-                  <option value="redirect">一律直连（流媒体全部 302）</option>
+                  <option value="proxy">全部代理</option>
+                  <option value="auto">按需直连源站（Static=true）</option>
+                  <option value="redirect">始终直连源站</option>
+                  <option value="smart">智能网盘直链（仅受信 115 原片）</option>
                 </select>
                 <div class="form-hint">只影响新建节点的初始值，已有节点保留各自保存的策略。</div>
               </div>
@@ -2653,6 +2669,7 @@ const STATS_SORT_DEFAULT_DIRECTIONS = {
   lastActivityAt: 'desc',
   node: 'asc',
   client: 'asc',
+  route: 'asc',
   plays: 'desc',
   sessions: 'desc',
   playbackMillis: 'desc',
@@ -3256,7 +3273,7 @@ function nodeCard(n) {
       <div class="chip-pack">
         <span class="chip blue">${targets.length} 上游</span>
         ${n.secret ? '<span class="chip warn">密钥</span>' : '<span class="chip">公开</span>'}
-        ${n.directExternal ? '<span class="chip blue">302直连</span>' : ''}
+        ${n.directExternal && directPlayOf(n) !== 'smart' ? '<span class="chip blue">直连外链</span>' : ''}
         <span class="chip">${n.impersonate === false ? '透传' : esc(identityLabel)}</span>
       </div>
     </td>
@@ -3491,14 +3508,15 @@ function fillNodeForm(n) {
 
 function getNodeFormData() {
   const g = (f) => { const el = document.getElementById('f-'+f); return el ? el.value : ''; };
+  const directPlay = currentDirectPlayRadio();
   return {
     name: g('name'), displayName: g('displayName'), target: g('target'),
     secret: g('secret'), tag: g('tag'), note: g('note'),
     impersonate: document.getElementById('f-impersonate').checked,
     impersonateProfile: normalizeImpersonateProfile(g('impersonateProfile')),
     sharedDeviceIdentity: document.getElementById('f-sharedDeviceIdentity').checked,
-    directExternal: document.getElementById('f-directExternal').checked,
-    directPlay: currentDirectPlayRadio(),
+    directExternal: directPlay !== 'smart' && document.getElementById('f-directExternal').checked,
+    directPlay,
     renewDays: parseInt(g('renewDays') || '0'),
     remindBeforeDays: parseInt(g('remindBeforeDays') || '0'),
     keepaliveAt: g('keepaliveAt'),
@@ -4506,7 +4524,12 @@ async function saveConfig() {
     config.spliceMinBodyKB = spliceKB;
   }
   const r = await api('config.set', { config });
-  if (r.ok) { closeConfigModal(); toast('系统配置已保存', 'ok'); }
+  if (r.ok) {
+    configDirectPlayMode = normalizeDirectPlay(r.config?.directPlayMode ?? config.directPlayMode);
+    configDefaultsLoaded = true;
+    closeConfigModal();
+    toast('系统配置已保存', 'ok');
+  }
   else toast('保存失败: ' + r.error, 'err');
 }
 
@@ -4750,12 +4773,33 @@ function syncStatsMobileSort() {
   button.setAttribute('aria-label', ascending ? '切换为降序' : '切换为升序');
 }
 
+function statsRouteLabel(stat) {
+  switch (stat.route) {
+    case 'cloud115': return '115 网盘直链';
+    case 'origin': return '源站直连';
+    case 'proxy': return 'VPS 代理中转';
+    case 'restricted': return '上游播放受限';
+    case 'external': return '其他外链直连';
+  }
+  // 旧记录只区分代理和直连，不含直连目标。
+  if (stat.mode === 'direct') return '直连（目标未知）';
+  if (stat.mode === 'proxy') return 'VPS 代理中转';
+  return '未记录';
+}
+
+function renderStatsRoute(stat) {
+  const label = esc(statsRouteLabel(stat));
+  return stat.route === 'restricted'
+    ? `<span class="stats-restricted">${label}<small>over_limit 超限提示，未指明原因</small></span>`
+    : label;
+}
+
 function renderStatsTable() {
   const stats = sortedStatsRows();
   const tbody = document.getElementById('statsBody');
   tbody.innerHTML = stats.length ? stats.map(s => `
-    <tr><td data-label="日期">${esc(s.day)}</td><td data-label="最近活动">${esc(formatStatsActivity(s))}</td><td data-label="Emby 节点">${esc(s.node)}</td><td data-label="客户端">${esc(s.client)}</td><td data-label="播放次数">${s.plays}</td><td data-label="会话数">${s.sessions}</td><td data-label="播放时长">${formatPlaybackDuration(statsPlaybackMillis(s))}</td><td data-label="入站流量">${formatBytes(trafficInboundBytes(s))}</td><td data-label="出站流量">${formatBytes(trafficOutboundBytes(s))}</td></tr>
-  `).join('') : '<tr class="table-empty-row"><td class="table-empty" colspan="9">暂无数据</td></tr>';
+    <tr><td data-label="日期">${esc(s.day)}</td><td data-label="最近活动">${esc(formatStatsActivity(s))}</td><td data-label="Emby 节点">${esc(s.node)}</td><td data-label="客户端">${esc(s.client)}</td><td data-label="最近线路">${renderStatsRoute(s)}</td><td data-label="播放次数">${s.plays}</td><td data-label="会话数">${s.sessions}</td><td data-label="播放时长">${formatPlaybackDuration(statsPlaybackMillis(s))}</td><td data-label="入站流量">${formatBytes(trafficInboundBytes(s))}</td><td data-label="出站流量">${formatBytes(trafficOutboundBytes(s))}</td></tr>
+  `).join('') : '<tr class="table-empty-row"><td class="table-empty" colspan="10">暂无数据</td></tr>';
   updateStatsSortHeaders();
 }
 
@@ -4776,6 +4820,7 @@ function compareStatsField(left, right, key) {
   if (key === 'day' || key === 'node' || key === 'client') {
     return statsTextCollator.compare(String(left?.[key] || ''), String(right?.[key] || ''));
   }
+  if (key === 'route') return statsTextCollator.compare(statsRouteLabel(left), statsRouteLabel(right));
   if (key === 'playbackMillis') return compareStatsNumber(statsPlaybackMillis(left), statsPlaybackMillis(right));
   if (key === 'inboundBytes') return compareStatsNumber(trafficInboundBytes(left), trafficInboundBytes(right));
   if (key === 'outboundBytes') return compareStatsNumber(trafficOutboundBytes(left), trafficOutboundBytes(right));
@@ -5576,6 +5621,7 @@ async function doSaveOrder() {
 function toggleSection(id, btn) {
   const el = document.getElementById(id);
   const collapsed = btn.classList.toggle('collapsed');
+  if (btn.hasAttribute('aria-expanded')) btn.setAttribute('aria-expanded', String(!collapsed));
   if (collapsed) {
     el.style.display = 'none';
   } else {
@@ -5641,9 +5687,10 @@ function toast(msg, type = 'info') {
 
 /* ── 直链播放策略 ─────────────────────────────────────────── */
 const DIRECT_PLAY_META = {
-  proxy: { label: '全部代理', hint: '所有流量经本机转发，客户端只看到代理地址' },
-  auto: { label: '按客户端请求', hint: '仅当客户端请求直链（Static=true）时 302 到源站' },
-  redirect: { label: '一律直连', hint: '流媒体请求全部 302 到源站，代理只处理 API' },
+  proxy: { label: '全部代理', hint: '本机代理播放流量。开启「直连外链」时，上游返回的外链除外。' },
+  auto: { label: '按需直连源站', hint: '仅当客户端请求原片（Static=true）时跳转到源站，其他请求走代理。' },
+  redirect: { label: '始终直连源站', hint: '所有流媒体请求都跳转到源站，客户端可见源站地址。' },
+  smart: { label: '智能网盘直链', hint: '仅当上游提供的原片地址或原片跳转目标属于受信的 115 域名时直连。其他播放走代理，保留上游超限提示。' },
 };
 const KEEPALIVE_KIND_META = {
   login: { label: '登录', desc: '使用账号密码登录一次' },
@@ -5697,7 +5744,19 @@ async function loadConfigDefaults() {
   }
 }
 
-const DIRECT_PLAY_INPUTS = ['proxy', 'auto', 'redirect'];
+const DIRECT_PLAY_INPUTS = Object.keys(DIRECT_PLAY_META);
+
+function syncDirectPlayState() {
+  const mode = currentDirectPlayRadio();
+  const smart = mode === 'smart';
+  const external = document.getElementById('f-directExternal');
+  external.disabled = smart;
+  if (smart) external.checked = false;
+  document.getElementById('f-directExternalHint').textContent = smart
+    ? '（智能网盘直链已接管，此开关已关闭）'
+    : '（上游返回 302 时，客户端直接访问外链）';
+  document.getElementById('f-directPlayHint').textContent = DIRECT_PLAY_META[mode].hint;
+}
 
 function directPlayInput(mode) {
   return document.getElementById('f-directPlay-' + mode);
@@ -5709,6 +5768,7 @@ function setDirectPlayRadio(value) {
     const input = directPlayInput(mode);
     if (input) input.checked = mode === picked;
   });
+  syncDirectPlayState();
 }
 
 function currentDirectPlayRadio() {

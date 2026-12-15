@@ -166,6 +166,8 @@ func (s *Store) InitSchema(ctx context.Context) error {
 			day TEXT NOT NULL,
 			node TEXT NOT NULL,
 			client TEXT NOT NULL,
+			route TEXT NOT NULL DEFAULT '',
+			route_ts INTEGER NOT NULL DEFAULT 0,
 			plays INTEGER DEFAULT 0,
 			playback_ms INTEGER DEFAULT 0,
 			bytes INTEGER DEFAULT 0,
@@ -201,6 +203,8 @@ func (s *Store) InitSchema(ctx context.Context) error {
 func (s *Store) ensurePlaybackStatColumns(ctx context.Context) error {
 	for table, columns := range map[string][]string{
 		"play_stats": {
+			"route TEXT NOT NULL DEFAULT ''",
+			"route_ts INTEGER NOT NULL DEFAULT 0",
 			"playback_ms INTEGER DEFAULT 0",
 			"inbound_bytes INTEGER DEFAULT 0",
 			"outbound_bytes INTEGER DEFAULT 0",

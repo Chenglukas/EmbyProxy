@@ -49,13 +49,21 @@ func (h *Handler) rawSigningKey() []byte {
 }
 
 func (h *Handler) signedRawLink(origin, selfPrefix, raw string) string {
+	return h.signedMediaLink(origin, selfPrefix, "/__raw__", raw)
+}
+
+func (h *Handler) signedMediaLink(origin, selfPrefix, route, raw string) string {
 	exp := time.Now().Add(rawLinkTTL).Unix()
 	payload := base64.RawURLEncoding.EncodeToString([]byte(raw))
 	q := url.Values{}
 	q.Set(rawLinkURLParam, payload)
 	q.Set(rawLinkExpParam, strconv.FormatInt(exp, 10))
-	q.Set(rawLinkSigParam, h.rawLinkSignature(selfPrefix, payload, exp))
-	return origin + selfPrefix + "/__raw__?" + q.Encode()
+	scope := selfPrefix
+	if route == cloudLinkPath {
+		scope += cloudLinkPath
+	}
+	q.Set(rawLinkSigParam, h.rawLinkSignature(scope, payload, exp))
+	return origin + selfPrefix + route + "?" + q.Encode()
 }
 
 func (h *Handler) signedRawURLFromQuery(r *http.Request, selfPrefix string) (string, bool) {
@@ -154,6 +162,9 @@ func rawRoutePrefixFromRequest(r *http.Request) string {
 		return ""
 	}
 	path := r.URL.EscapedPath()
+	if strings.HasSuffix(path, cloudLinkPath) {
+		return strings.TrimSuffix(path, cloudLinkPath)
+	}
 	rawIdx := strings.Index(path, "/__raw__")
 	if rawIdx < 0 {
 		return ""

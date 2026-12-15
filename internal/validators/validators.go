@@ -103,7 +103,7 @@ func ValidateNodeInput(input map[string]any) Result {
 		Tag:                  truncate(strings.TrimSpace(asString(input["tag"])), 64),
 		Note:                 truncate(strings.TrimSpace(asString(input["note"])), 64),
 		DisplayName:          truncate(regexp.MustCompile(`\s+`).ReplaceAllString(strings.TrimSpace(asString(input["displayName"])), " "), 32),
-		DirectExternal:       ToBool(input["directExternal"]),
+		DirectExternal:       directPlay != storage.DirectPlaySmart && ToBool(input["directExternal"]),
 		RenewDays:            renewDays,
 		RemindBeforeDays:     remindBeforeDays,
 		KeepaliveAt:          keepaliveAt,
@@ -303,8 +303,10 @@ func validateDirectPlay(value any) (string, string) {
 		return storage.DirectPlayAuto, ""
 	case storage.DirectPlayRedirect:
 		return storage.DirectPlayRedirect, ""
+	case storage.DirectPlaySmart:
+		return storage.DirectPlaySmart, ""
 	default:
-		return "", "直链策略只能是 proxy / auto / redirect"
+		return "", "直链策略只能是 proxy / auto / redirect / smart"
 	}
 }
 
