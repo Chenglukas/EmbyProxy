@@ -143,6 +143,47 @@ func TestHLSRedirectKeepsExternalAndOpaqueURIs(t *testing.T) {
 	}
 }
 
+func TestHLSChunkedRange(t *testing.T) {
+	const raw = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"/audio/1/list.m3u8\"\n"
+	rewritten := strings.Replace(raw, "/audio/", "/lowmem/audio/", 1)
+	for _, tc := range []struct {
+		name, rg string
+		total    int
+		want     string
+	}{
+		{"full", "bytes=0-65535", 0, rewritten},
+		{"short-probe", "bytes=0-5", 0, raw},
+		{"exact", "bytes=0-65535", len(raw), rewritten},
+		{"truncated", "bytes=0-65535", len(raw) + 8, ""},
+		{"overlong", "bytes=0-", len(raw) - 1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.total > 0 {
+					w.Header().Set("Content-Range", "bytes 0-"+strconv.Itoa(tc.total-1)+"/"+strconv.Itoa(tc.total))
+					w.WriteHeader(206)
+				}
+				w.(http.Flusher).Flush()
+				_, _ = w.Write([]byte(raw))
+			}))
+			defer origin.Close()
+			h := newLowMemEnv(t, origin.URL)
+			defer h.CloseAllIdleConnections()
+			r := httptest.NewRequest("GET", "/lowmem/videos/1/master.m3u8", nil)
+			r.Header.Set("Range", tc.rg)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if tc.want == "" {
+				if w.Code != http.StatusBadGateway {
+					t.Fatalf("invalid span returned %d %q", w.Code, w.Body.String())
+				}
+			} else if w.Code != 200 || w.Body.String() != tc.want {
+				t.Fatalf("got %d %q, want %q", w.Code, w.Body.String(), tc.want)
+			}
+		})
+	}
+}
+
 func TestHLSResponseSelection(t *testing.T) {
 	for _, tc := range []struct {
 		method      string

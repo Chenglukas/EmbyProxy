@@ -24,6 +24,22 @@ import (
 	"embyproxy/internal/storage"
 )
 
+type failingFlushRecorder struct{ *httptest.ResponseRecorder }
+
+func (failingFlushRecorder) FlushError() error { return net.ErrClosed }
+
+func TestCaptureWriterFlushError(t *testing.T) {
+	w := &captureWriter{ResponseWriter: failingFlushRecorder{httptest.NewRecorder()}}
+	if err := http.NewResponseController(w).Flush(); err != net.ErrClosed {
+		t.Fatalf("Flush() = %v, want %v", err, net.ErrClosed)
+	}
+	recorder := httptest.NewRecorder()
+	w.ResponseWriter = recorder
+	if err := http.NewResponseController(w).Flush(); err != nil || !recorder.Flushed {
+		t.Fatalf("legacy Flush: err=%v flushed=%t", err, recorder.Flushed)
+	}
+}
+
 func TestCaptureFilePathStaysWithinDataDirectory(t *testing.T) {
 	cwd := t.TempDir()
 	recorder := &Recorder{cfg: config.Config{CWD: cwd}}

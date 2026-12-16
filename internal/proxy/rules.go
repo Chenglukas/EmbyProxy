@@ -15,7 +15,7 @@ var (
 	nodeNameRE             = regexp.MustCompile(`(?i)^[a-z0-9_-]{1,32}$`)
 	staticExtRE            = regexp.MustCompile(`(?i)\.(jpg|jpeg|gif|png|svg|ico|webp|js|css|woff2?|ttf|otf|map|webmanifest|srt|ass|vtt|sub)$`)
 	embyImagesRE           = regexp.MustCompile(`(?i)(/Images/|/Icons/|/Branding/|/emby/covers/)`)
-	streamingRE            = regexp.MustCompile(`(?i)\.(mp4|m4v|m4s|m4a|ogv|webm|mkv|mov|avi|wmv|flv|ts|m3u8|mpd)$`)
+	streamingRE            = regexp.MustCompile(`(?i)\.(mp4|m4v|m4s|m4a|aac|ac3|ec3|eac3|mp3|ogv|webm|mkv|mov|avi|wmv|flv|ts|m3u8|mpd)$`)
 	capyClientRE           = regexp.MustCompile(`(?i)(capy\s*player|capyplayer|卡皮巴拉)`)
 	embyPathRE             = regexp.MustCompile(`(?i)^/emby(/|$)`)
 	embyPrefixRE           = regexp.MustCompile(`(?i)^/emby`)

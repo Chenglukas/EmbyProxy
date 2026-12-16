@@ -423,6 +423,21 @@ func (h *Handler) trySpliceResponse(w http.ResponseWriter, r *http.Request, res 
 	return stats, true
 }
 
+// CopyBuffer returns either side's error. Only an upstream failure is retryable.
+type spliceTailWriter struct {
+	out idleTimeoutConn
+	err error
+}
+
+func (w *spliceTailWriter) Write(p []byte) (int, error) {
+	n, err := w.out.Write(p)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	w.err = err
+	return n, err
+}
+
 // spliceResumeTail repairs a spliced stream that lost its upstream connection:
 // it re-requests the missing byte range and writes it straight to the same client
 // socket. Byte accounting is exact, so the client still sees one coherent body.
@@ -462,18 +477,19 @@ func (h *Handler) spliceResumeTail(client *net.TCPConn, res *http.Response, sent
 			_ = resp.Body.Close()
 			return resumed, err
 		}
-		lastErr = nil
 		// Refresh the deadline on each write, not once for a multi-GB tail.
-		out := &idleTimeoutConn{Conn: client, timeout: proxyConnIdleTimeout}
+		out := &spliceTailWriter{out: idleTimeoutConn{Conn: client, timeout: proxyConnIdleTimeout}}
 		copied, copyErr := io.CopyBuffer(out, io.LimitReader(resp.Body, total-offset), buf)
 		resumed += copied
 		_ = resp.Body.Close()
-		if copyErr != nil {
-			lastErr = copyErr
-			_ = client.SetWriteDeadline(time.Time{})
-			break
-		}
 		_ = client.SetWriteDeadline(time.Time{})
+		if out.err != nil {
+			return resumed, out.err
+		}
+		if sent+resumed == total {
+			return resumed, nil
+		}
+		lastErr = copyErr
 	}
 	if sent+resumed < total && lastErr == nil {
 		lastErr = io.ErrUnexpectedEOF

@@ -243,7 +243,7 @@ func rangeStartZero(value string) bool {
 	if len(m) != 2 {
 		return false
 	}
-	return m[1] == "0"
+	return strings.TrimLeft(m[1], "0") == ""
 }
 
 func directNodeName(value string) string {

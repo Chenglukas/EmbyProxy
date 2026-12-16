@@ -403,7 +403,15 @@ func (h *Handler) handleMediaProxy(ctx context.Context, r *http.Request, node st
 		finishImageCacheFill()
 	}
 	finalRes := res
-	if isPlaybackAPI && shouldRewriteHLS(r, res, headers, targetURL) {
+	rewriteList := isPlaybackAPI && shouldRewriteHLS(r, res, headers, targetURL)
+	if rewriteList {
+		rewriteList, err = verifyHLSRange(res, r.Header.Get("Range"))
+		if err != nil {
+			closeResponseBody(res)
+			return nil, err
+		}
+	}
+	if rewriteList {
 		prefix := routePrefix(parsed.Name, node.Secret)
 		deleteHeaders(headers, "ETag", "Content-Digest", "Digest", "Repr-Digest", "Accept-Ranges", "Content-Range")
 		// The player sees the requested URL, not the final URL of an upstream

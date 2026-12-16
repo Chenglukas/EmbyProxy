@@ -18,6 +18,22 @@ import (
 	"embyproxy/internal/storage"
 )
 
+type failingFlushRecorder struct{ *httptest.ResponseRecorder }
+
+func (failingFlushRecorder) FlushError() error { return os.ErrDeadlineExceeded }
+
+func TestStatusWriterFlushError(t *testing.T) {
+	w := &statusWriter{ResponseWriter: failingFlushRecorder{httptest.NewRecorder()}}
+	if err := http.NewResponseController(w).Flush(); err != os.ErrDeadlineExceeded {
+		t.Fatalf("Flush() = %v, want %v", err, os.ErrDeadlineExceeded)
+	}
+	recorder := httptest.NewRecorder()
+	w.ResponseWriter = recorder
+	if err := http.NewResponseController(w).Flush(); err != nil || !recorder.Flushed {
+		t.Fatalf("legacy Flush: err=%v flushed=%t", err, recorder.Flushed)
+	}
+}
+
 func TestShouldPrintVersion(t *testing.T) {
 	tests := []struct {
 		name string

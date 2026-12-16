@@ -181,6 +181,7 @@ func (h *Handler) copyResponseBodyWithResume(w http.ResponseWriter, r *http.Requ
 		}
 		reader.reader = io.LimitReader(current.Body, remaining)
 		reader.abort = streamAbortFunc(current)
+		writer.abort = reader.abort
 		// Leave the final attempt on the regular socket deadline. Only
 		// accelerate retries when If-Range can use a strong entity tag.
 		if idle > 0 && progress.attempts < streamResumeMaxAttempts && reader.abort != nil && hotTagRE.MatchString(plan.validator.etag) {
@@ -196,6 +197,14 @@ func (h *Handler) copyResponseBodyWithResume(w http.ResponseWriter, r *http.Requ
 		// maximum geometry, and the old code additionally held an unused 1 MiB
 		// staging buffer per response on top of the pipeline.
 		n, chunkReadErr, writeErr := copyStreamPipelinedHint(writer, reader, remaining)
+		// A replacement Range request can stall before its first byte. Send
+		// any pending tail before detaching this attempt's cancellation hook.
+		if n < remaining && writeErr == nil && writer.delayed != nil {
+			writer.delayed.fire()
+		}
+		if flushErr := writer.stopFlush(); flushErr != nil {
+			writeErr = flushErr
+		}
 		if stopWatch != nil {
 			stopWatch()
 		}
@@ -461,7 +470,8 @@ func streamResumeInitialFullRange(value string) bool {
 	if len(parts) != 2 || !strings.EqualFold(strings.TrimSpace(parts[0]), "bytes") {
 		return false
 	}
-	return strings.TrimSpace(parts[1]) == "0-"
+	spec := strings.TrimSpace(parts[1])
+	return len(spec) > 1 && strings.TrimLeft(spec, "0") == "-"
 }
 
 func streamResumeSingleByteRange(value string) bool {
