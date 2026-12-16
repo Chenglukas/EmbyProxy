@@ -12,7 +12,16 @@ import (
 	"time"
 )
 
-const streamResumeMaxAttempts = 2
+const (
+	// streamResumeMaxFailures bounds consecutive resume attempts that deliver
+	// no bytes at all. Any attempt that moves the stream forward resets the
+	// counter, so a long playback can survive many stalls as long as the origin
+	// keeps making progress between them.
+	streamResumeMaxFailures = 3
+	// streamResumeRetryDelay is the base pause before retrying a replacement
+	// request that failed before any response could be read.
+	streamResumeRetryDelay = 250 * time.Millisecond
+)
 
 type upstreamClientContextKey struct{}
 type streamResumeSourceContextKey struct{}
@@ -33,10 +42,50 @@ type streamResumeValidator struct {
 
 type streamResumeProgress struct {
 	attempts     int
+	failures     int
 	resumedBytes int64
 	firstFrom    int64
 	err          error
 	resumeErr    bool
+}
+
+// streamResumeRetryableError marks a replacement request that failed before a
+// response could be validated (dial, TLS, or transport errors). Validation
+// failures are not retryable: the origin answered with an incompatible range.
+type streamResumeRetryableError struct {
+	err error
+}
+
+func (e *streamResumeRetryableError) Error() string { return e.err.Error() }
+func (e *streamResumeRetryableError) Unwrap() error { return e.err }
+
+func streamResumeRetryable(err error) bool {
+	var retryable *streamResumeRetryableError
+	return errors.As(err, &retryable)
+}
+
+// waitStreamResumeRetry pauses before the next replacement request. It returns
+// false when the downstream request was canceled while waiting.
+func waitStreamResumeRetry(r *http.Request, failures int) bool {
+	delay := time.Duration(failures) * streamResumeRetryDelay
+	if delay > 2*time.Second {
+		delay = 2 * time.Second
+	}
+	if delay <= 0 {
+		return true
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	if r == nil {
+		<-timer.C
+		return true
+	}
+	select {
+	case <-timer.C:
+		return true
+	case <-r.Context().Done():
+		return false
+	}
 }
 
 func attachUpstreamClient(res *http.Response, client *http.Client) {
@@ -74,7 +123,7 @@ func upstreamClientForResponse(res *http.Response) *http.Client {
 }
 
 func (h *Handler) streamResumePlan(r *http.Request, res *http.Response) (streamResumePlan, bool) {
-	if streamResumeMaxAttempts < 1 || r == nil || res == nil || res.Body == nil {
+	if streamResumeMaxFailures < 1 || r == nil || res == nil || res.Body == nil {
 		return streamResumePlan{}, false
 	}
 	if r.Method != http.MethodGet || streamResumeSource(res) == "" {
@@ -165,7 +214,6 @@ func (h *Handler) copyResponseBodyWithResume(w http.ResponseWriter, r *http.Requ
 	started := time.Now()
 	reader := &bodyCopyReader{started: started}
 	writer := newBodyCopyWriter(w, r, res)
-	defer writer.stopFlush()
 	idle := resumeReadIdle()
 	progress := streamResumeProgress{firstFrom: -1}
 	expectedBytes := plan.responseLength()
@@ -181,10 +229,10 @@ func (h *Handler) copyResponseBodyWithResume(w http.ResponseWriter, r *http.Requ
 		}
 		reader.reader = io.LimitReader(current.Body, remaining)
 		reader.abort = streamAbortFunc(current)
-		writer.abort = reader.abort
-		// Leave the final attempt on the regular socket deadline. Only
-		// accelerate retries when If-Range can use a strong entity tag.
-		if idle > 0 && progress.attempts < streamResumeMaxAttempts && reader.abort != nil && hotTagRE.MatchString(plan.validator.etag) {
+		// Arm the idle watchdog on every attempt. A stalled origin is exactly
+		// what the resume loop exists to repair, so the last attempt must not
+		// fall back to the much longer socket deadline and hang the player.
+		if idle > 0 && reader.abort != nil {
 			reader.reader = &idleResumeReader{Reader: reader.reader, idle: idle, abort: reader.abort}
 		}
 		// Bind to this attempt, not the mutable reader shared across retries.
@@ -197,14 +245,6 @@ func (h *Handler) copyResponseBodyWithResume(w http.ResponseWriter, r *http.Requ
 		// maximum geometry, and the old code additionally held an unused 1 MiB
 		// staging buffer per response on top of the pipeline.
 		n, chunkReadErr, writeErr := copyStreamPipelinedHint(writer, reader, remaining)
-		// A replacement Range request can stall before its first byte. Send
-		// any pending tail before detaching this attempt's cancellation hook.
-		if n < remaining && writeErr == nil && writer.delayed != nil {
-			writer.delayed.fire()
-		}
-		if flushErr := writer.stopFlush(); flushErr != nil {
-			writeErr = flushErr
-		}
 		if stopWatch != nil {
 			stopWatch()
 		}
@@ -231,10 +271,17 @@ func (h *Handler) copyResponseBodyWithResume(w http.ResponseWriter, r *http.Requ
 			readErr = chunkReadErr
 			break
 		}
-		if progress.attempts >= streamResumeMaxAttempts {
+		if n > 0 {
+			// Forward progress: this stall starts a new incident instead of
+			// extending a streak of failures.
+			progress.failures = 0
+		} else {
+			progress.failures++
+		}
+		closeResponseBody(current)
+		if progress.failures >= streamResumeMaxFailures {
 			progress.err = fmt.Errorf("stream resume attempts exhausted: %w", chunkReadErr)
 			progress.resumeErr = true
-			closeResponseBody(current)
 			readErr = progress.err
 			break
 		}
@@ -243,15 +290,25 @@ func (h *Handler) copyResponseBodyWithResume(w http.ResponseWriter, r *http.Requ
 		if progress.firstFrom < 0 {
 			progress.firstFrom = nextStart
 		}
-		progress.attempts++
-		// A failed body isn't reusable. Another read can block the replacement
-		// stream, and keeping it open can occupy the last upstream slot.
-		closeResponseBody(current)
-		nextResp, err := h.resumeStreamResponse(current, plan, nextStart)
-		if err != nil {
-			progress.err = err
+		var nextResp *http.Response
+		for {
+			progress.attempts++
+			nextResp, readErr = h.resumeStreamResponse(current, plan, nextStart)
+			if readErr == nil {
+				break
+			}
 			progress.resumeErr = true
-			readErr = err
+			if !streamResumeRetryable(readErr) || progress.failures+1 >= streamResumeMaxFailures {
+				progress.err = fmt.Errorf("stream resume attempts exhausted: %w", readErr)
+				break
+			}
+			progress.failures++
+			if !waitStreamResumeRetry(r, progress.failures) {
+				progress.err = fmt.Errorf("stream resume canceled: %w", readErr)
+				break
+			}
+		}
+		if readErr != nil {
 			break
 		}
 		current = nextResp
@@ -294,7 +351,7 @@ func (h *Handler) resumeStreamResponse(current *http.Response, plan streamResume
 	nextResp, err := client.Do(nextReq.WithContext(attempt))
 	if err != nil {
 		cancel(err)
-		return nil, err
+		return nil, &streamResumeRetryableError{err: err}
 	}
 	// Like runTargetAttempt, keep the parent for the next Range request.
 	nextResp.Body = &cancelOnCloseBody{ReadCloser: nextResp.Body, cancel: cancel}
@@ -535,6 +592,9 @@ func setStreamResumeAccessLogFields(ctx context.Context, progress streamResumePr
 	}
 	logResumeErr := progress.err != nil && (progress.attempts > 0 || progress.resumeErr)
 	SetAccessLogField(ctx, "streamResumeAttempts", progress.attempts)
+	if progress.failures > 0 {
+		SetAccessLogField(ctx, "streamResumeFailures", progress.failures)
+	}
 	if progress.resumedBytes > 0 {
 		SetAccessLogField(ctx, "streamResumeBytes", progress.resumedBytes)
 	}
@@ -551,7 +611,7 @@ func addStreamResumeLogFields(ctx context.Context, meta map[string]any) {
 		return
 	}
 	fields := AccessLogFields(ctx)
-	for _, key := range []string{"streamResumeAttempts", "streamResumeBytes", "streamResumeFrom", "streamResumeError"} {
+	for _, key := range []string{"streamResumeAttempts", "streamResumeFailures", "streamResumeBytes", "streamResumeFrom", "streamResumeError"} {
 		if value, ok := fields[key]; ok {
 			meta[key] = value
 		}

@@ -1022,7 +1022,6 @@ func newBodyCopyWriter(w http.ResponseWriter, r *http.Request, res *http.Respons
 	out := &bodyCopyWriter{writer: w}
 	if isPlaybackBody(r, res) {
 		out.flush = http.NewResponseController(w).Flush
-		out.abort = streamAbortFunc(res)
 	}
 	return out
 }
@@ -1031,7 +1030,6 @@ func (h *Handler) copyResponseBody(w http.ResponseWriter, r *http.Request, res *
 	started := time.Now()
 	reader := &bodyCopyReader{reader: res.Body, started: started, abort: streamAbortFunc(res)}
 	writer := newBodyCopyWriter(w, r, res)
-	defer writer.stopFlush()
 	if r != nil {
 		if abort := reader.abort; abort != nil {
 			// A player that closes its socket cancels the inbound request context,
@@ -1043,9 +1041,6 @@ func (h *Handler) copyResponseBody(w http.ResponseWriter, r *http.Request, res *
 	}
 	hint := responseContentLength(res)
 	copied, readErr, writeErr := copyStreamPipelinedHint(writer, reader, hint)
-	if flushErr := writer.stopFlush(); flushErr != nil {
-		writeErr = flushErr
-	}
 	// io.EOF is how a body normally ends; only a real transport failure is an
 	// error here.
 	if errors.Is(readErr, io.EOF) {
@@ -1155,8 +1150,6 @@ func (r *bodyCopyReader) Read(p []byte) (int, error) {
 type bodyCopyWriter struct {
 	writer       io.Writer
 	flush        func() error
-	abort        func()
-	delayed      *playbackFlush
 	startupWait  time.Duration
 	bytes        int64
 	calls        int64
@@ -1167,73 +1160,19 @@ type bodyCopyWriter struct {
 	shortWrite   bool
 }
 
-// Serialize delayed flushes with writes, including when the origin is blocked
-// in Read. Even a large Write can leave a partial chunk in net/http's buffer.
-type playbackFlush struct {
-	mu      sync.Mutex
-	flush   func() error
-	abort   func()
-	timer   *time.Timer
-	pending bool
-	err     error
-}
-
-func (f *playbackFlush) fire() {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.pending {
-		f.pending = false
-		if err := f.flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
-			f.err = err
-			if f.abort != nil {
-				f.abort()
-			}
-		}
-	}
-}
-
-func (w *bodyCopyWriter) stopFlush() error {
-	if f := w.delayed; f != nil {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		f.pending = false
-		f.timer.Stop()
-		w.delayed = nil
-		if f.err != nil {
-			w.lastErr = f.err
-			return f.err
-		}
-	}
-	return nil
-}
-
 func (w *bodyCopyWriter) Write(p []byte) (int, error) {
 	started := time.Now()
-	if f := w.delayed; f != nil {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		if f.err != nil {
-			w.lastErr = f.err
-			return 0, f.err
-		}
-	}
 	n, err := w.writer.Write(p)
 	if w.flush != nil && err == nil && n > 0 && n == len(p) {
-		if w.bytes == 0 {
-			if flushErr := w.flush(); errors.Is(flushErr, http.ErrNotSupported) {
-				w.flush = nil
-			} else {
-				err = flushErr
-			}
+		// Flush every write. Media bytes are timing-sensitive: a delayed or
+		// coalesced flush adds latency, and when the first write is large the
+		// remaining bytes would sit in the server buffer until the timer fires
+		// or the next Write arrives — which can be seconds away on a stalled
+		// or sparse stream.
+		if flushErr := w.flush(); errors.Is(flushErr, http.ErrNotSupported) {
+			w.flush = nil
 		} else {
-			const delay = 20 * time.Millisecond
-			if w.delayed == nil {
-				w.delayed = &playbackFlush{flush: w.flush, abort: w.abort, pending: true}
-				w.delayed.timer = time.AfterFunc(delay, w.delayed.fire)
-			} else if !w.delayed.pending {
-				w.delayed.pending = true
-				w.delayed.timer.Reset(delay)
-			}
+			err = flushErr
 		}
 	}
 	finished := time.Now()

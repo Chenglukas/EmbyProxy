@@ -442,7 +442,7 @@ func (w *spliceTailWriter) Write(p []byte) (int, error) {
 // it re-requests the missing byte range and writes it straight to the same client
 // socket. Byte accounting is exact, so the client still sees one coherent body.
 func (h *Handler) spliceResumeTail(client *net.TCPConn, res *http.Response, sent, total int64) (int64, error) {
-	if client == nil || res == nil || sent >= total || streamResumeMaxAttempts < 1 {
+	if client == nil || res == nil || sent >= total || streamResumeMaxFailures < 1 {
 		return 0, nil
 	}
 	base := res.Request
@@ -461,7 +461,8 @@ func (h *Handler) spliceResumeTail(client *net.TCPConn, res *http.Response, sent
 
 	var resumed int64
 	var lastErr error
-	for attempt := 0; attempt < streamResumeMaxAttempts && sent+resumed < total; attempt++ {
+	failures := 0
+	for sent+resumed < total && failures < streamResumeMaxFailures {
 		offset := sent + resumed
 		spliceTracef("spliceResume offset=%d total=%d", offset, total)
 		req, err := newStreamResumeRequest(base, plan, offset)
@@ -471,6 +472,10 @@ func (h *Handler) spliceResumeTail(client *net.TCPConn, res *http.Response, sent
 		resp, err := upstream.Do(req)
 		if err != nil {
 			lastErr = err
+			failures++
+			if failures < streamResumeMaxFailures && !waitStreamResumeRetry(base, failures) {
+				return resumed, err
+			}
 			continue
 		}
 		if err := validateResumeSpan(resp, plan, offset); err != nil {
@@ -489,7 +494,18 @@ func (h *Handler) spliceResumeTail(client *net.TCPConn, res *http.Response, sent
 		if sent+resumed == total {
 			return resumed, nil
 		}
+		if copied > 0 {
+			failures = 0
+		} else {
+			failures++
+		}
 		lastErr = copyErr
+		if failures > 0 && failures < streamResumeMaxFailures && !waitStreamResumeRetry(base, failures) {
+			if lastErr == nil {
+				lastErr = io.ErrUnexpectedEOF
+			}
+			return resumed, lastErr
+		}
 	}
 	if sent+resumed < total && lastErr == nil {
 		lastErr = io.ErrUnexpectedEOF

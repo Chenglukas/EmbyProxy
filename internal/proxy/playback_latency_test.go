@@ -181,7 +181,7 @@ func TestPlaybackRepeatedResume(t *testing.T) {
 	req.Header.Set("Range", "bytes=2-7")
 	w := &playbackFlushRecorder{ResponseRecorder: httptest.NewRecorder()}
 	h.ServeHTTP(w, req)
-	if w.Code != 206 || w.Body.String() != "234567" || calls.Load() != 3 || w.flushes != 2 {
+	if w.Code != 206 || w.Body.String() != "234567" || calls.Load() != 3 || w.flushes != 3 {
 		t.Fatalf("code=%d body=%q calls=%d flushes=%d", w.Code, w.Body.String(), calls.Load(), w.flushes)
 	}
 }
