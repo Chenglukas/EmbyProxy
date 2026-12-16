@@ -235,3 +235,20 @@ jobs:
             VERSION=${{ steps.build_meta.outputs.version }}
             COMMIT=${{ steps.build_meta.outputs.commit }}
             BUILT_AT=${{ steps.build_meta.outputs.built_at }}
+
+  deploy:
+    name: Deploy to server
+    needs: publish-docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - name: Deploy via restricted SSH key
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          echo "xzyjs.xyz ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILAre4IeBBGDc3bQgCp3GwEOD4MJGR6QqSxfX0/v3i4U" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes -o ConnectTimeout=30 root@xzyjs.xyz "$GITHUB_REF_NAME"
