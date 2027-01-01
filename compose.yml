@@ -117,8 +117,9 @@ services:
 
     healthcheck:
       # 与 Dockerfile 的 HEALTHCHECK 同一个探针，写在这里便于按环境调间隔。
-      # GET /admin 免鉴权返回 200；ADMIN_TOKEN 非法时返回 500，判不健康是预期。
-      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:${PORT:-8787}/admin || exit 1"]
+      # GET /healthz 轻量端点（3 字节，无 DB/上游访问），健康返回 200；
+      # ADMIN_TOKEN 非法时返回 500，判不健康是预期。
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:${PORT:-8787}/healthz || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3

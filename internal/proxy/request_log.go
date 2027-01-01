@@ -35,6 +35,19 @@ func SetAccessLogField(ctx context.Context, key string, value any) {
 	fields.values[key] = value
 }
 
+func DeleteAccessLogField(ctx context.Context, key string) {
+	if ctx == nil || key == "" {
+		return
+	}
+	fields, ok := ctx.Value(accessLogFieldsKey{}).(*accessLogFields)
+	if !ok {
+		return
+	}
+	fields.mu.Lock()
+	delete(fields.values, key)
+	fields.mu.Unlock()
+}
+
 func AccessLogFields(ctx context.Context) map[string]any {
 	fields, ok := ctx.Value(accessLogFieldsKey{}).(*accessLogFields)
 	if !ok {
@@ -75,6 +88,12 @@ func AccessLogResponseBodyStart(ctx context.Context) (time.Time, bool) {
 // LogRequestStarted emits the client-side request start access log once per request.
 func LogRequestStarted(ctx context.Context, log *logging.Logger, r *http.Request, ip, node string) {
 	if log == nil || r == nil || !log.AccessEnabled() || requestlog.AccessLogSuppressed(ctx) {
+		return
+	}
+	// requestStarted duplicates the requestFinished line for every single
+	// request. Only emit it when debug logging is actually enabled; at the
+	// default info level it must not consume buffer/history capacity either.
+	if !log.Enabled("debug") {
 		return
 	}
 	if !requestlog.MarkRequestStarted(ctx) {

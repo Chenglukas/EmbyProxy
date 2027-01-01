@@ -28,10 +28,39 @@ func detectCgroup() (int64, string) {
 }
 
 func readCgroupV2() (int64, bool) {
-	paths := []string{"/sys/fs/cgroup/memory.max"}
-	if rel := cgroupPathFromProc("/sys/fs/cgroup"); rel != "" {
-		paths = append([]string{filepath.Join("/sys/fs/cgroup", rel, "memory.max")}, paths...)
+	return readCgroupMin("/sys/fs/cgroup", "memory.max")
+}
+
+// readCgroupMin walks from the process's own cgroup up through every ancestor
+// to the mount root and returns the smallest finite limit. A parent slice or
+// container cgroup can set a tighter ceiling than the leaf, so reading only the
+// leaf and root overestimates the usable memory.
+func readCgroupMin(mount, filename string) (int64, bool) {
+	rel := cgroupPathFromProc(mount)
+	paths := []string{}
+	seen := map[string]bool{}
+	add := func(path string) {
+		if !seen[path] {
+			seen[path] = true
+			paths = append(paths, path)
+		}
 	}
+	if rel != "" {
+		cur := filepath.Clean(rel)
+		for {
+			add(filepath.Join(mount, cur, filename))
+			if cur == "." || cur == string(filepath.Separator) {
+				break
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+	}
+	add(filepath.Join(mount, filename))
+	var smallest int64
 	for _, path := range paths {
 		raw, err := os.ReadFile(path)
 		if err != nil {
@@ -41,32 +70,19 @@ func readCgroupV2() (int64, bool) {
 		if value == "" || value == "max" {
 			continue
 		}
-		n, err := strconv.ParseInt(value, 10, 64)
+		n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
 		if err != nil || n <= 0 || n >= 1<<60 {
 			continue
 		}
-		return n, true
+		if smallest == 0 || n < smallest {
+			smallest = n
+		}
 	}
-	return 0, false
+	return smallest, smallest > 0
 }
 
 func readCgroupV1() (int64, bool) {
-	paths := []string{"/sys/fs/cgroup/memory/memory.limit_in_bytes"}
-	if rel := cgroupPathFromProc("/sys/fs/cgroup/memory"); rel != "" {
-		paths = append([]string{filepath.Join("/sys/fs/cgroup/memory", rel, "memory.limit_in_bytes")}, paths...)
-	}
-	for _, path := range paths {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		n, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
-		if err != nil || n <= 0 || n >= 1<<60 {
-			continue
-		}
-		return n, true
-	}
-	return 0, false
+	return readCgroupMin("/sys/fs/cgroup/memory", "memory.limit_in_bytes")
 }
 
 // cgroupPathFromProc extracts this process's cgroup path from /proc/self/cgroup

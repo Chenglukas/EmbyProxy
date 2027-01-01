@@ -116,12 +116,120 @@ func TestHotCacheRevalidate(t *testing.T) {
 	for i, want := range []string{"abc", "expired\n", "UVW", "UVW", "abc", "abc"} {
 		stage.Store(int32(i))
 		w, f := hotGet(h, "bytes=0-2", "one")
-		if w.Body.String() != want || (i == 1 && w.Code != 403) || (i >= 2 && i <= 3 && f["hotCache"] != "fallback") || (i >= 4 && f["hotCache"] != "bypass") {
+		if w.Body.String() != want || (i == 1 && w.Code != 403) || (i >= 2 && i <= 3 && f["hotCache"] != "fallback") {
 			t.Fatalf("stage %d: %q %v", i, w.Body.String(), f)
+		}
+		// An upstream private/no-store answer with a strong validator is now
+		// cached internally (the client still receives no-store).
+		if i == 4 && f["hotCache"] == "bypass" {
+			t.Fatalf("stage 4: private/no-store response was not cached: %v", f)
+		}
+		// A weak ETag is not an If-Range validator and stays a bypass.
+		if i == 5 && f["hotCache"] != "bypass" {
+			t.Fatalf("stage 5: weak ETag should bypass, got %v", f)
+		}
+		if i == 5 && f["hotCacheReason"] != "weak-or-invalid-etag" {
+			t.Fatalf("stage 5: weak ETag reason = %v, want weak-or-invalid-etag", f["hotCacheReason"])
 		}
 		if n, _ := StreamBudget(); n != 0 {
 			t.Fatalf("reserved=%d", n)
 		}
+	}
+}
+
+// Real Emby stream answers commonly carry Cache-Control: private, no-store.
+// The hot cache is process-local and keyed by authentication identity, so it
+// must still cache those bytes internally for readahead while the client
+// response stays no-store.
+func TestHotCacheAllowsPrivateNoStoreUpstreamMedia(t *testing.T) {
+	t.Setenv("PROXY_HOT_CACHE_MB", "1")
+	data := make([]byte, 512<<10)
+	for i := range data {
+		data[i] = byte((i*13 + 7) % 251)
+	}
+	var calls, transferred atomic.Int64
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("ETag", `"private-media-v1"`)
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("Content-Type", "video/mp4")
+		http.ServeContent(&hotCounter{w, &transferred}, r, "v.mp4", time.Time{}, bytes.NewReader(data))
+	}))
+	defer origin.Close()
+	h := newLowMemEnv(t, origin.URL)
+	defer h.CloseAllIdleConnections()
+
+	first, fields := hotGet(h, "bytes=0-131071", "one")
+	if first.Code != 206 || len(first.Body.Bytes()) != 131072 || fields["hotCache"] != "miss" {
+		t.Fatalf("first range = %d len=%d fields=%v", first.Code, len(first.Body.Bytes()), fields)
+	}
+	if fields["hotCacheValidator"] != "etag" {
+		t.Fatalf("first hotCacheValidator = %v, want etag", fields["hotCacheValidator"])
+	}
+	transferred.Store(0)
+	second, fields := hotGet(h, "bytes=0-131071", "one")
+	if second.Code != 206 || !bytes.Equal(second.Body.Bytes(), data[:131072]) || fields["hotCache"] != "hit" {
+		t.Fatalf("cached range = %d len=%d fields=%v", second.Code, len(second.Body.Bytes()), fields)
+	}
+	if got := transferred.Swap(0); got != 1 {
+		t.Fatalf("second read pulled %d bytes from upstream; want only the 1-byte validation tail", got)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("upstream calls = %d, want 2 (one validation byte per hit)", calls.Load())
+	}
+	if cc := second.Header().Get("Cache-Control"); cc != "no-store, no-transform" {
+		t.Fatalf("client Cache-Control = %q, want no-store, no-transform", cc)
+	}
+}
+
+// Some Emby media answers omit ETag entirely. Last-Modified or the total
+// length must still allow the head-readahead cache to work.
+func TestHotCacheWorksWithoutETag(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		modified time.Time
+	}{
+		{name: "last-modified", modified: time.Unix(1700000000, 0).UTC()},
+		{name: "size-only", modified: time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PROXY_HOT_CACHE_MB", "1")
+			data := make([]byte, 256<<10)
+			for i := range data {
+				data[i] = byte((i*29 + 3) % 251)
+			}
+			var calls atomic.Int64
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				// Deliberately no ETag; ServeContent only emits Last-Modified
+				// when modified is non-zero.
+				w.Header().Set("Cache-Control", "private, no-store")
+				w.Header().Set("Content-Type", "video/mp4")
+				http.ServeContent(w, r, "v.mp4", tc.modified, bytes.NewReader(data))
+			}))
+			defer origin.Close()
+			h := newLowMemEnv(t, origin.URL)
+			defer h.CloseAllIdleConnections()
+
+			first, fields := hotGet(h, "bytes=0-131071", "one")
+			if first.Code != 206 || len(first.Body.Bytes()) != 131072 || fields["hotCache"] != "miss" {
+				t.Fatalf("first range = %d len=%d fields=%v", first.Code, len(first.Body.Bytes()), fields)
+			}
+			wantValidator := "size"
+			if !tc.modified.IsZero() {
+				wantValidator = "last-modified"
+			}
+			if fields["hotCacheValidator"] != wantValidator {
+				t.Fatalf("hotCacheValidator = %v, want %s", fields["hotCacheValidator"], wantValidator)
+			}
+			second, fields := hotGet(h, "bytes=0-131071", "one")
+			if second.Code != 206 || !bytes.Equal(second.Body.Bytes(), data[:131072]) || fields["hotCache"] != "hit" {
+				t.Fatalf("cached range = %d len=%d fields=%v", second.Code, len(second.Body.Bytes()), fields)
+			}
+			if calls.Load() != 2 {
+				t.Fatalf("upstream calls = %d, want 2", calls.Load())
+			}
+		})
 	}
 }
 

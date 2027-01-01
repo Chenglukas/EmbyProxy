@@ -106,6 +106,10 @@ func New(cfg config.Config, store *storage.Store, checker *auth.Checker, tg *tel
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Admin pages and APIs carry session cookies, ADMIN_TOKEN, node secrets and
+	// keepalive passwords in both directions. Never persist any of them into
+	// traffic capture files, even when capture is enabled for proxy debugging.
+	capture.Suppress(r)
 	path := strings.TrimSuffix(r.URL.Path, "/")
 	if r.Method == http.MethodGet && (path == "/admin" || path == "") {
 		capture.SetMeta(r, map[string]any{"mode": "admin", "stage": "admin-page"})
@@ -192,7 +196,10 @@ func (h *Handler) handleAuth(w http.ResponseWriter, r *http.Request, path string
 			"twoFactor":        status,
 		})
 	case r.Method == http.MethodPost && path == "/admin/auth/logout":
-		h.checker.Logout(r)
+		if err := h.checker.Logout(r); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "INTERNAL_ERROR"})
+			return
+		}
 		auth.ClearSessionCookie(w, r)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	case r.Method == http.MethodGet && path == "/admin/auth/status":
@@ -538,6 +545,9 @@ func (h *Handler) handleAuthorizedAPI(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) decodeAPIRequest(w http.ResponseWriter, r *http.Request) (map[string]any, string, bool) {
 	ctx := r.Context()
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(30 * time.Second))
+	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 	r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
 	var body map[string]any
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -583,16 +593,25 @@ func (h *Handler) dispatch(ctx context.Context, uid, action string, body map[str
 		h.dropKeepaliveStates(ctx, name)
 		return ok(), http.StatusOK
 	case "batchDelete":
+		deleted := []string{}
+		failed := []map[string]any{}
 		for _, name := range arrayStrings(body["names"]) {
 			nm := validators.NormalizeName(name)
 			if nm == "" {
 				continue
 			}
-			_ = h.store.DeleteNode(ctx, uid, nm)
+			if err := h.store.DeleteNode(ctx, uid, nm); err != nil {
+				failed = append(failed, map[string]any{"name": nm, "error": err.Error()})
+				continue
+			}
+			deleted = append(deleted, nm)
 			h.reset(uid, nm)
 			h.dropKeepaliveStates(ctx, nm)
 		}
-		return ok(), http.StatusOK
+		if len(failed) > 0 {
+			return map[string]any{"ok": false, "error": fmt.Sprintf("%d 个节点删除失败", len(failed)), "deleted": deleted, "failed": failed}, http.StatusOK
+		}
+		return map[string]any{"ok": true, "deleted": deleted}, http.StatusOK
 	case "toggleFav":
 		name := validators.NormalizeName(body["name"])
 		node, err := h.store.GetNode(ctx, uid, name)
@@ -1166,19 +1185,25 @@ func (h *Handler) save(ctx context.Context, uid string, body map[string]any) map
 			}
 		}
 	}
-	if err := h.store.SaveNode(ctx, uid, node); err != nil {
-		return fail(err.Error())
+	if oldName != "" && oldName != node.Name {
+		if err := h.store.RenameNode(ctx, uid, oldName, node); err != nil {
+			return fail(err.Error())
+		}
+	} else {
+		if err := h.store.SaveNode(ctx, uid, node); err != nil {
+			return fail(err.Error())
+		}
 	}
 	h.pruneKeepaliveStates(ctx, node)
 	h.reset(uid, node.Name)
 	if oldName != "" && oldName != node.Name {
-		_ = h.store.DeleteNode(ctx, uid, oldName)
 		h.reset(uid, oldName)
 	}
 	return map[string]any{"ok": true, "node": node}
 }
 
 func (h *Handler) importNodes(ctx context.Context, uid string, body map[string]any) map[string]any {
+	preserveLocal := validators.ToBool(body["preserveLocal"])
 	items := arrayMaps(body["nodes"])
 	if len(items) == 0 {
 		if one := mapFromAny(body["node"]); one != nil {
@@ -1193,6 +1218,27 @@ func (h *Handler) importNodes(ctx context.Context, uid string, body map[string]a
 		if validated.Error != "" {
 			results = append(results, map[string]any{"ok": false, "name": item["name"], "error": validated.Error})
 			continue
+		}
+		if preserveLocal {
+			// Instance sync exports a portable subset of node fields. When the
+			// target already has this node, keep settings that are local to it
+			// (direct-play strategy, keepalive credentials/rules and runtime
+			// playback state) instead of letting zero defaults erase them.
+			existing, err := h.store.GetNode(ctx, uid, validated.Node.Name)
+			if err != nil {
+				results = append(results, map[string]any{"ok": false, "name": validated.Node.Name, "error": err.Error()})
+				continue
+			}
+			if existing != nil {
+				validated.Node.DirectPlay = existing.DirectPlay
+				if existing.DirectPlay == storage.DirectPlaySmart {
+					validated.Node.DirectExternal = false
+				}
+				validated.Node.KeepaliveUser = existing.KeepaliveUser
+				validated.Node.KeepalivePass = existing.KeepalivePass
+				validated.Node.KeepaliveRules = existing.KeepaliveRules
+				validated.Node.LastPlayAt = existing.LastPlayAt
+			}
 		}
 		if err := h.store.SaveNode(ctx, uid, validated.Node); err != nil {
 			results = append(results, map[string]any{"ok": false, "name": validated.Node.Name, "error": err.Error()})

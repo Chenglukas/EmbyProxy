@@ -2,6 +2,7 @@ package logging
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -731,7 +732,55 @@ func (h *logHistory) open() error {
 	if err := h.pruneStaleRotatedLocked(); err != nil {
 		return err
 	}
+	if err := h.truncateIncompleteTailLocked(); err != nil {
+		return err
+	}
 	return h.loadIndexLocked()
+}
+
+// truncateIncompleteTailLocked drops a half-written JSON line left by a hard
+// kill. Without this the first new log line is appended directly to the broken
+// tail, becoming unparseable and disappearing on the next restart.
+func (h *logHistory) truncateIncompleteTailLocked() error {
+	f, err := os.OpenFile(h.path, os.O_RDWR, 0o600)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	size := info.Size()
+	if size == 0 {
+		return nil
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], size-1); err != nil {
+		return err
+	}
+	if last[0] == '\n' {
+		return nil
+	}
+	const chunkSize = 4096
+	for pos := size; pos > 0; {
+		start := pos - chunkSize
+		if start < 0 {
+			start = 0
+		}
+		chunk := make([]byte, pos-start)
+		if _, err := f.ReadAt(chunk, start); err != nil {
+			return err
+		}
+		if idx := bytes.LastIndexByte(chunk, '\n'); idx >= 0 {
+			return f.Truncate(start + int64(idx) + 1)
+		}
+		pos = start
+	}
+	return f.Truncate(0)
 }
 
 // pruneStaleRotatedLocked removes rotated files left behind by a larger previous

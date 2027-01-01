@@ -209,11 +209,16 @@ func (c *Checker) ConfirmTwoFactorSetup(r *http.Request, sessionKey, setupID, co
 		return Session{}, TwoFactorStatus{}, Result{Status: http.StatusInternalServerError, Error: "INTERNAL_ERROR"}
 	}
 	envelope.LastUsedStep = step
+	// Rotate and durably revoke the old sessions before persisting the new 2FA
+	// state. If the rotation write fails, the old session table is left
+	// untouched and we must not leave 2FA enabled while old cookies still work.
+	if err := c.replaceAllSessionsWith(session, sessionFamily); err != nil {
+		return Session{}, TwoFactorStatus{}, Result{Status: http.StatusInternalServerError, Error: "INTERNAL_ERROR"}
+	}
 	if err := c.store.SaveAdmin2FAConfig(r.Context(), envelope); err != nil {
 		return Session{}, TwoFactorStatus{}, Result{Status: http.StatusInternalServerError, Error: "INTERNAL_ERROR"}
 	}
 	c.clearFailure(&c.totpFails, c.ClientIP(r))
-	c.replaceAllSessionsWith(session, sessionFamily)
 	status := TwoFactorStatus{
 		Configured:        true,
 		Enforced:          !c.cfg.Admin2FADisabled,
@@ -254,10 +259,12 @@ func (c *Checker) DisableTwoFactor(r *http.Request, sessionKey, token, currentCo
 	if err != nil || c.store == nil {
 		return Session{}, TwoFactorStatus{}, Result{Status: http.StatusInternalServerError, Error: "INTERNAL_ERROR"}
 	}
+	if err := c.replaceAllSessionsWith(session, sessionFamily); err != nil {
+		return Session{}, TwoFactorStatus{}, Result{Status: http.StatusInternalServerError, Error: "INTERNAL_ERROR"}
+	}
 	if err := c.store.DeleteAdmin2FAConfig(r.Context()); err != nil {
 		return Session{}, TwoFactorStatus{}, Result{Status: http.StatusInternalServerError, Error: "INTERNAL_ERROR"}
 	}
-	c.replaceAllSessionsWith(session, sessionFamily)
 	status := TwoFactorStatus{EmergencyDisabled: c.cfg.Admin2FADisabled}
 	return session, status, Result{OK: true, UID: "admin", Role: "admin", SessionKey: session.Key, AuthMethod: "session"}
 }

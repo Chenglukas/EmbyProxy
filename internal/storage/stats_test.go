@@ -1485,15 +1485,32 @@ func TestGetRangeStatsUsesMinuteBucketsAndPrune(t *testing.T) {
 		t.Fatalf("PrunePlayBuckets failed: %v", err)
 	}
 
-	// Verify old stat is gone, but new stat remains
-	allStatsAfter, _, _, err := store.GetRangeStats(ctx, now-50*24*60*60*1000, now+60*60*1000)
+	// The raw minute bucket for the old day is gone ...
+	var oldBucketRows int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM play_buckets WHERE node = 'node-old'`).Scan(&oldBucketRows); err != nil {
+		t.Fatalf("query old buckets error = %v", err)
+	}
+	if oldBucketRows != 0 {
+		t.Fatalf("old minute buckets = %d after prune, want 0", oldBucketRows)
+	}
+
+	// ... but long-range stats still include the old day through the durable
+	// daily aggregate fallback instead of silently dropping it.
+	allStatsAfter, proxyAfter, directAfter, err := store.GetRangeStats(ctx, now-50*24*60*60*1000, now+60*60*1000)
 	if err != nil {
 		t.Fatalf("GetRangeStats after prune failed: %v", err)
 	}
+	foundOldAfter := false
 	for _, s := range allStatsAfter {
 		if s.Node == "node-old" {
-			t.Fatalf("old play stat still exists after prune")
+			foundOldAfter = true
 		}
+	}
+	if !foundOldAfter {
+		t.Fatal("old daily stats disappeared from long-range report after bucket prune")
+	}
+	if proxyAfter != 2 || directAfter != 1 {
+		t.Fatalf("proxy/direct plays after bucket prune = %d/%d, want 2/1", proxyAfter, directAfter)
 	}
 }
 
@@ -1526,5 +1543,47 @@ func TestPrunePlaybackStatesRemovesOnlyExpiredRows(t *testing.T) {
 	}
 	if keys != "active" {
 		t.Fatalf("remaining playback state keys = %q, want active", keys)
+	}
+}
+
+func TestFailedPlaybackDoesNotRefreshLastPlayTS(t *testing.T) {
+	ctx := context.Background()
+	store := newStatsTestStore(t)
+	base := time.Date(2026, 6, 8, 9, 0, 0, 0, localtime.Location()).UnixMilli()
+	makeInput := func(status int, occurred int64) PlaybackInput {
+		return PlaybackInput{
+			Node:        Node{Name: "node"},
+			RequestIP:   "127.0.0.1",
+			Headers:     http.Header{"User-Agent": {"client"}, "X-Emby-Device-Id": {"dev"}, "X-Emby-Session-Id": {"sess"}},
+			Status:      status,
+			IsPlayback:  true,
+			Mode:        "proxy",
+			RequestURL:  "/emby/Sessions/Playing",
+			Method:      http.MethodPost,
+			RequestBody: []byte(`{"ItemId":"1","SessionId":"sess","PlaySessionId":"play"}`),
+			OccurredAt:  occurred,
+		}
+	}
+	lastPlay := func() int64 {
+		var ts int64
+		if err := store.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT last_play_ts FROM keepalive_state WHERE node = ?), 0)`, "admin:node").Scan(&ts); err != nil {
+			t.Fatalf("query last_play_ts: %v", err)
+		}
+		return ts
+	}
+	if err := store.LogPlayback(ctx, makeInput(http.StatusForbidden, base)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.LogPlayback(ctx, makeInput(http.StatusInternalServerError, base+1000)); err != nil {
+		t.Fatal(err)
+	}
+	if got := lastPlay(); got != 0 {
+		t.Fatalf("failed playback refreshed last_play_ts = %d, want 0", got)
+	}
+	if err := store.LogPlayback(ctx, makeInput(http.StatusNoContent, base+2000)); err != nil {
+		t.Fatal(err)
+	}
+	if got := lastPlay(); got != base+2000 {
+		t.Fatalf("successful playback last_play_ts = %d, want %d", got, base+2000)
 	}
 }

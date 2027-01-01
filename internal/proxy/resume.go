@@ -315,6 +315,8 @@ func (h *Handler) copyResponseBodyWithResume(w http.ResponseWriter, r *http.Requ
 	}
 
 	stats := bodyCopyStats{readBytes: reader.bytes, writeBytes: writer.bytes}
+	SetAccessLogField(requestContext(r), "streamCopyMode", "copy+resume")
+	setBodyCopySummaryFields(r, reader, writer, started, writer.bytes)
 	if debugCopyProfile {
 		h.log.Info("copy", "copy profile", map[string]any{
 			"event":   "copyProfileResume",
@@ -346,17 +348,21 @@ func (h *Handler) resumeStreamResponse(current *http.Response, plan streamResume
 	if err != nil {
 		return nil, err
 	}
-	parent := nextReq.Context()
-	attempt, cancel := context.WithCancelCause(parent)
+	baseParent := nextReq.Context()
+	traceCtx, traceState := ensureUpstreamTrace(baseParent)
+	traceState.beginAttempt(traceCtx)
+	traceCtx = withUpstreamAttemptTrace(traceCtx, traceState, time.Now())
+	attempt, cancel := context.WithCancelCause(traceCtx)
 	nextResp, err := client.Do(nextReq.WithContext(attempt))
 	if err != nil {
 		cancel(err)
 		return nil, &streamResumeRetryableError{err: err}
 	}
+	traceState.recordResponse(attempt, nextResp)
 	// Like runTargetAttempt, keep the parent for the next Range request.
 	nextResp.Body = &cancelOnCloseBody{ReadCloser: nextResp.Body, cancel: cancel}
 	if nextResp.Request != nil {
-		nextResp.Request = nextResp.Request.WithContext(parent)
+		nextResp.Request = nextResp.Request.WithContext(baseParent)
 	}
 	attachUpstreamClient(nextResp, client)
 	markStreamResumeCandidate(nextResp, streamResumeSource(current))

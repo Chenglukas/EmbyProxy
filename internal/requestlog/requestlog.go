@@ -11,6 +11,7 @@ type accessLogStateKey struct{}
 
 type accessLogState struct {
 	suppressed     atomic.Bool
+	debugFinished  atomic.Bool
 	requestStarted atomic.Bool
 	mu             sync.Mutex
 	requestURI     string
@@ -34,6 +35,20 @@ func SuppressAccessLog(ctx context.Context) {
 func AccessLogSuppressed(ctx context.Context) bool {
 	st := state(ctx)
 	return st != nil && st.suppressed.Load()
+}
+
+// SetDebugFinished downgrades the requestFinished access line for this
+// request to debug level (and skips it entirely when debug is not enabled).
+func SetDebugFinished(ctx context.Context) {
+	st := state(ctx)
+	if st != nil {
+		st.debugFinished.Store(true)
+	}
+}
+
+func DebugFinished(ctx context.Context) bool {
+	st := state(ctx)
+	return st != nil && st.debugFinished.Load()
 }
 
 // MarkRequestStarted records that the request start access log has been emitted.

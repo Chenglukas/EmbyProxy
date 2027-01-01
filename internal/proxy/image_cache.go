@@ -32,6 +32,10 @@ const (
 	imageCacheEvictTargetRatio    = 0.9
 	imageCacheTouchInterval       = 10 * time.Minute
 	imageCacheDefaultClientMaxAge = 60 // seconds, used when the disk cache is off
+	imageCacheNegativeTTL404      = 2 * time.Minute
+	imageCacheNegativeTTL5xx      = 30 * time.Second
+	imageCacheSourceRequest       = "request"
+	imageCacheSourcePrefetch      = "prefetch"
 )
 
 var imageCacheIgnoredQueryParams = map[string]bool{
@@ -52,6 +56,24 @@ var imageCacheIgnoredQueryParams = map[string]bool{
 	"x-mediabrowser-device-name":    true,
 	"x-emby-language":               true,
 	"x-mediabrowser-language":       true,
+	// Only unambiguous device/session identifiers are dropped. Anything that
+	// might select a different representation (user, version, "t", ...) stays
+	// in the key so two different images can never collapse into one entry.
+	"device_id":       true,
+	"deviceid":        true,
+	"session_id":      true,
+	"sessionid":       true,
+	"play_session_id": true,
+	"playsessionid":   true,
+	// Cache-busters some clients append per render or per retry.
+	"_":           true,
+	"ts":          true,
+	"timestamp":   true,
+	"cb":          true,
+	"cachebuster": true,
+	"cache_bust":  true,
+	"rand":        true,
+	"random":      true,
 }
 
 // imageCacheVariantParams are the render options that used to split one poster
@@ -66,7 +88,6 @@ var imageCacheVariantParams = map[string]bool{
 	"quality":     true,
 	"fixedwidth":  true,
 	"fixedheight": true,
-	"blur":        true,
 }
 
 // imageCacheOptions is everything the cache instance needs from SystemConfig.
@@ -116,6 +137,9 @@ type imageDiskCache struct {
 
 	hits        atomic.Int64
 	misses      atomic.Int64
+	negativeHit atomic.Int64
+	prefetchHit atomic.Int64
+	prefetchNew atomic.Int64
 	coalesced   atomic.Int64
 	stores      atomic.Int64
 	servedBytes atomic.Int64
@@ -131,19 +155,27 @@ type imageIndexEntry struct {
 }
 
 type ImageCacheStats struct {
-	Enabled     bool   `json:"enabled"`
-	Dir         string `json:"dir"`
-	Bytes       int64  `json:"bytes"`
-	Files       int    `json:"files"`
-	Entries     int    `json:"entries"`
-	MaxBytes    int64  `json:"maxBytes"`
-	Hits        int64  `json:"hits"`
-	Misses      int64  `json:"misses"`
-	Coalesced   int64  `json:"coalesced"`
-	Stores      int64  `json:"stores"`
-	Evicted     int64  `json:"evicted"`
-	EvictedByte int64  `json:"evictedBytes"`
-	ServedBytes int64  `json:"servedBytes"`
+	Enabled  bool   `json:"enabled"`
+	Dir      string `json:"dir"`
+	Bytes    int64  `json:"bytes"`
+	Files    int    `json:"files"`
+	Entries  int    `json:"entries"`
+	MaxBytes int64  `json:"maxBytes"`
+	Hits     int64  `json:"hits"`
+	Misses   int64  `json:"misses"`
+	// PositiveHits/NegativeHits split real image bodies from cached 404/5xx
+	// statuses. HitRate keeps the historical all-hit denominator for
+	// compatibility; PositiveHitRate is the honest image-cache hit rate.
+	PositiveHits    int64   `json:"positiveHits"`
+	NegativeHits    int64   `json:"negativeHits"`
+	PositiveHitRate float64 `json:"positiveHitRate"`
+	PrefetchStores  int64   `json:"prefetchStores"`
+	PrefetchHits    int64   `json:"prefetchHits"`
+	Coalesced       int64   `json:"coalesced"`
+	Stores          int64   `json:"stores"`
+	Evicted         int64   `json:"evicted"`
+	EvictedByte     int64   `json:"evictedBytes"`
+	ServedBytes     int64   `json:"servedBytes"`
 	// HitRate is hits/(hits+misses), computed server side so every client shows
 	// the same number.
 	HitRate       float64 `json:"hitRate"`
@@ -163,10 +195,18 @@ type imageCacheMeta struct {
 	// served a smaller image forever.
 	VariantWidth  int `json:"variantWidth,omitempty"`
 	VariantHeight int `json:"variantHeight,omitempty"`
+	// VariantQuality is the effective JPEG/render quality (default 90 when the
+	// client did not send quality=). It lets a later higher-quality request
+	// upgrade an entry even though quality is folded out of the unified key.
+	VariantQuality int `json:"variantQuality,omitempty"`
 	// Size is the stored body length. Content-Length is stripped from the stored
 	// headers, so a hit would otherwise answer chunked and the accounting would
 	// never see the bytes it saved the upstream.
 	Size int64 `json:"size,omitempty"`
+	// Source records how the entry was filled ("request" or "prefetch") so a
+	// hit can report imageCacheSource and the admin stats can count prefetch
+	// effectiveness separately. Older entries without it count as request.
+	Source string `json:"source,omitempty"`
 }
 
 type imageCachePaths struct {
@@ -334,32 +374,52 @@ func imageCacheKeyHash(key string) string {
 }
 
 func (c *imageDiskCache) get(r *http.Request, key string, reqOrigin string, env config.ProxyEnv) (*http.Response, bool) {
+	res, ok, _ := c.getWithMeta(r, key, reqOrigin, env)
+	return res, ok
+}
+
+func (c *imageDiskCache) getWithMeta(r *http.Request, key string, reqOrigin string, env config.ProxyEnv) (*http.Response, bool, imageCacheMeta) {
 	if c == nil || key == "" || r == nil || !imageCacheLookupMethod(r.Method) || r.Header.Get("Range") != "" {
-		return nil, false
+		return nil, false, imageCacheMeta{}
 	}
 	if c.opts.RequireToken && !hasImageTokenShape(r) {
 		// An unauthenticated hit would hand a private-library cover to anyone who
 		// guesses an item id. Treat it as a miss so upstream decides.
 		c.rejects.Add(1)
 		c.missAdd()
-		return nil, false
+		return nil, false, imageCacheMeta{}
 	}
 	paths := c.paths(key)
 	meta, ok := c.readMeta(paths, key)
 	if !ok {
 		c.missAdd()
-		return nil, false
+		return nil, false, imageCacheMeta{}
 	}
 	if c.expired(meta, c.now()) {
 		c.remove(paths)
 		c.missAdd()
-		return nil, false
+		return nil, false, imageCacheMeta{}
+	}
+	if isNegativeImageStatus(meta.Status) {
+		// Negative entry: the upstream already told us this poster is missing or
+		// failing. Answer the same status locally for a short window instead of
+		// sending every retry upstream again. Failures are never client-cached.
+		headers := cloneHeader(meta.Header)
+		addCORSHeaders(headers, reqOrigin, env)
+		headers.Del("Vary")
+		headers.Del("Content-Length")
+		headers.Del("Content-Encoding")
+		headers.Del("Transfer-Encoding")
+		deleteHeaders(headers, "ETag", "Last-Modified", "Content-Range", "Content-MD5", "Digest", "Content-Digest", "Repr-Digest", "Accept-Ranges")
+		headers.Set("Cache-Control", "no-store")
+		c.noteHit(meta, 0)
+		return textResponse(meta.Status, "", headers), true, meta
 	}
 	if c.opts.UnifyVariants && imageCacheVariantUpgraded(meta, r.URL) {
 		// The client now wants a bigger render than the one on disk. Leave the
 		// entry in place: the miss path refetches and overwrites it.
 		c.missAdd()
-		return nil, false
+		return nil, false, imageCacheMeta{}
 	}
 
 	headers := cloneHeader(meta.Header)
@@ -373,26 +433,26 @@ func (c *imageDiskCache) get(r *http.Request, key string, reqOrigin string, env 
 		if !c.cachedBodyExists(paths) {
 			c.remove(paths)
 			c.missAdd()
-			return nil, false
+			return nil, false, imageCacheMeta{}
 		}
 		headers.Del("Content-Length")
 		c.noteHit(meta, 0)
-		return textResponse(http.StatusNotModified, "", headers), true
+		return textResponse(http.StatusNotModified, "", headers), true, meta
 	}
 	if strings.EqualFold(r.Method, http.MethodHead) {
 		if !c.cachedBodyExists(paths) {
 			c.remove(paths)
 			c.missAdd()
-			return nil, false
+			return nil, false, imageCacheMeta{}
 		}
 		c.noteHit(meta, 0)
-		return textResponse(meta.Status, "", headers), true
+		return textResponse(meta.Status, "", headers), true, meta
 	}
 	body, err := os.Open(paths.body)
 	if err != nil {
 		c.remove(paths)
 		c.missAdd()
-		return nil, false
+		return nil, false, imageCacheMeta{}
 	}
 	if meta.Size > 0 {
 		headers.Set("Content-Length", strconv.FormatInt(meta.Size, 10))
@@ -403,7 +463,20 @@ func (c *imageDiskCache) get(r *http.Request, key string, reqOrigin string, env 
 		Status:     fmt.Sprintf("%d %s", meta.Status, http.StatusText(meta.Status)),
 		Header:     headers,
 		Body:       body,
-	}, true
+	}, true, meta
+}
+
+// hasFresh reports whether key already has an unexpired entry (a real image or
+// a negative result). Prefetch uses it to skip work without counting a hit.
+func (c *imageDiskCache) hasFresh(key string) bool {
+	if c == nil || key == "" {
+		return false
+	}
+	meta, ok := c.readMeta(c.paths(key), key)
+	if !ok || c.expired(meta, c.now()) {
+		return false
+	}
+	return meta.Status == http.StatusOK || isNegativeImageStatus(meta.Status)
 }
 
 func (m imageCacheMeta) contentLength() int64 {
@@ -425,6 +498,12 @@ func (m imageCacheMeta) contentLength() int64 {
 // does not turn every hit into a write.
 func (c *imageDiskCache) noteHit(meta imageCacheMeta, size int64) {
 	c.hits.Add(1)
+	if isNegativeImageStatus(meta.Status) {
+		c.negativeHit.Add(1)
+	}
+	if meta.Source == imageCacheSourcePrefetch {
+		c.prefetchHit.Add(1)
+	}
 	if size > 0 {
 		c.servedBytes.Add(size)
 	}
@@ -435,12 +514,52 @@ func (c *imageDiskCache) missAdd() {
 	c.misses.Add(1)
 }
 
+func setImageCacheHitFields(ctx context.Context, meta imageCacheMeta) {
+	source := meta.Source
+	if source == "" {
+		source = imageCacheSourceRequest
+	}
+	SetAccessLogField(ctx, "imageCacheSource", source)
+	if isNegativeImageStatus(meta.Status) {
+		SetAccessLogField(ctx, "imageCacheNegativeHit", true)
+	}
+}
+
 func imageCacheVariantUpgraded(meta imageCacheMeta, target *url.URL) bool {
+	metaQuality := meta.VariantQuality
+	if metaQuality <= 0 {
+		metaQuality = imageCacheDefaultQuality
+	}
+	if imageCacheQuality(target) > metaQuality {
+		return true
+	}
 	if meta.VariantWidth <= 0 && meta.VariantHeight <= 0 {
 		return false
 	}
 	width, height := imageCacheVariant(target)
+	if width == 0 && height == 0 {
+		// The cached body is a bounded render (for example a 720px prefetch),
+		// but the client asked for the original by omitting all size options.
+		return true
+	}
 	return width > meta.VariantWidth || height > meta.VariantHeight
+}
+
+const imageCacheDefaultQuality = 90
+
+func imageCacheQuality(target *url.URL) int {
+	if target == nil || target.RawQuery == "" {
+		return imageCacheDefaultQuality
+	}
+	for key, values := range target.Query() {
+		if !strings.EqualFold(key, "quality") || len(values) == 0 {
+			continue
+		}
+		if value, err := strconv.Atoi(strings.TrimSpace(values[0])); err == nil && value > 0 {
+			return value
+		}
+	}
+	return imageCacheDefaultQuality
 }
 
 // hasImageTokenShape accepts anything that looks like an Emby credential. The
@@ -489,7 +608,62 @@ func tokenShapeOK(value string) bool {
 	return true
 }
 
+// storeNegative records a short-lived metadata-only entry for a missing or
+// failing image. Only GET without Range is cached; 404 is kept longer than a
+// 5xx so a deleted image stops costing upstream round trips without pinning a
+// transient failure for long.
+func (c *imageDiskCache) storeNegative(r *http.Request, key string, res *http.Response, headers http.Header) bool {
+	if c == nil || key == "" || r == nil || res == nil || r.Header.Get("Range") != "" || !strings.EqualFold(r.Method, http.MethodGet) {
+		return false
+	}
+	if !isNegativeImageStatus(res.StatusCode) {
+		return false
+	}
+	ttl := imageCacheNegativeTTL5xx
+	if res.StatusCode == http.StatusNotFound {
+		ttl = imageCacheNegativeTTL404
+	}
+	paths := c.paths(key)
+	if existing, ok := c.readMeta(paths, key); ok && !c.expired(existing, c.now()) && existing.Status == http.StatusOK {
+		// A larger-variant refetch can fail with 404/500 while the smaller
+		// cached poster is still perfectly usable. Never let a negative result
+		// poison that fresh positive entry.
+		return false
+	}
+	if err := os.MkdirAll(paths.dir, 0o755); err != nil {
+		return false
+	}
+	now := c.now()
+	meta := imageCacheMeta{
+		KeyHash:   paths.hash,
+		Status:    res.StatusCode,
+		Header:    imageCacheStoredHeaders(headers),
+		CreatedAt: now.Unix(),
+		ExpiresAt: now.Add(ttl).Unix(),
+	}
+	data, err := json.Marshal(meta)
+	if err != nil {
+		return false
+	}
+	_ = os.Remove(paths.body)
+	tmpMeta := paths.meta + "." + strconv.FormatInt(time.Now().UnixNano(), 10) + ".tmp"
+	if err := os.WriteFile(tmpMeta, data, 0o644); err != nil {
+		return false
+	}
+	if err := os.Rename(tmpMeta, paths.meta); err != nil {
+		_ = os.Remove(tmpMeta)
+		return false
+	}
+	c.setCachedMeta(paths.hash, meta, now)
+	c.indexRemove(paths.hash)
+	return true
+}
+
 func (c *imageDiskCache) wrapStore(r *http.Request, key string, res *http.Response, headers http.Header, onDone ...func()) bool {
+	return c.wrapStoreFrom(imageCacheSourceRequest, r, key, res, headers, onDone...)
+}
+
+func (c *imageDiskCache) wrapStoreFrom(source string, r *http.Request, key string, res *http.Response, headers http.Header, onDone ...func()) bool {
 	if c == nil || key == "" || r == nil || res == nil || res.Body == nil {
 		return false
 	}
@@ -503,6 +677,14 @@ func (c *imageDiskCache) wrapStore(r *http.Request, key string, res *http.Respon
 	if err := os.MkdirAll(paths.dir, 0o755); err != nil {
 		return false
 	}
+	width, height := imageCacheVariant(r.URL)
+	if source == imageCacheSourcePrefetch {
+		// Prefetch is background work and must never replace a fresh entry just
+		// written by a real client request (which may be a larger variant).
+		if existing, ok := c.readMeta(paths, key); ok && !c.expired(existing, c.now()) {
+			return false
+		}
+	}
 	tmp, err := os.CreateTemp(paths.dir, filepath.Base(paths.body)+".*.tmp")
 	if err != nil {
 		return false
@@ -512,15 +694,16 @@ func (c *imageDiskCache) wrapStore(r *http.Request, key string, res *http.Respon
 		done = onDone[0]
 	}
 	now := c.now().Unix()
-	width, height := imageCacheVariant(r.URL)
 	meta := imageCacheMeta{
-		KeyHash:       paths.hash,
-		Status:        res.StatusCode,
-		Header:        imageCacheStoredHeaders(headers),
-		CreatedAt:     now,
-		ExpiresAt:     now + int64(c.ttl.Seconds()),
-		VariantWidth:  width,
-		VariantHeight: height,
+		KeyHash:        paths.hash,
+		Status:         res.StatusCode,
+		Header:         imageCacheStoredHeaders(headers),
+		CreatedAt:      now,
+		ExpiresAt:      now + int64(c.ttl.Seconds()),
+		VariantWidth:   width,
+		VariantHeight:  height,
+		VariantQuality: imageCacheQuality(r.URL),
+		Source:         source,
 	}
 	res.Body = &imageCacheWriteCloser{
 		cache:    c,
@@ -646,6 +829,10 @@ func (c *imageDiskCache) Stats(enabled bool) (ImageCacheStats, error) {
 	stats.RequireToken = c.opts.RequireToken
 	stats.Hits = c.hits.Load()
 	stats.Misses = c.misses.Load()
+	stats.NegativeHits = c.negativeHit.Load()
+	stats.PositiveHits = max(0, stats.Hits-stats.NegativeHits)
+	stats.PrefetchStores = c.prefetchNew.Load()
+	stats.PrefetchHits = c.prefetchHit.Load()
 	stats.Coalesced = c.coalesced.Load()
 	stats.Stores = c.stores.Load()
 	stats.Evicted = c.evicted.Load()
@@ -653,6 +840,9 @@ func (c *imageDiskCache) Stats(enabled bool) (ImageCacheStats, error) {
 	stats.ServedBytes = c.servedBytes.Load()
 	if total := stats.Hits + stats.Misses; total > 0 {
 		stats.HitRate = float64(stats.Hits) / float64(total)
+	}
+	if total := stats.PositiveHits + stats.Misses; total > 0 {
+		stats.PositiveHitRate = float64(stats.PositiveHits) / float64(total)
 	}
 	c.cleanupMu.Lock()
 	defer c.cleanupMu.Unlock()
@@ -743,7 +933,7 @@ func (c *imageDiskCache) readMeta(paths imageCachePaths, key string) (imageCache
 		c.remove(paths)
 		return imageCacheMeta{}, false
 	}
-	if !c.cachedBodyExists(paths) {
+	if !isNegativeImageStatus(meta.Status) && !c.cachedBodyExists(paths) {
 		c.remove(paths)
 		return imageCacheMeta{}, false
 	}
@@ -753,6 +943,11 @@ func (c *imageDiskCache) readMeta(paths imageCachePaths, key string) (imageCache
 
 func (c *imageDiskCache) expired(meta imageCacheMeta, now time.Time) bool {
 	nowUnix := now.Unix()
+	if isNegativeImageStatus(meta.Status) {
+		// Negative entries carry their own short TTL; the image cache's normal
+		// multi-day retention must not extend them.
+		return meta.ExpiresAt <= 0 || meta.ExpiresAt <= nowUnix
+	}
 	ttlSeconds := int64(c.ttl.Seconds())
 	if meta.CreatedAt > 0 && ttlSeconds > 0 {
 		return meta.CreatedAt+ttlSeconds <= nowUnix
@@ -761,6 +956,10 @@ func (c *imageDiskCache) expired(meta imageCacheMeta, now time.Time) bool {
 		return meta.ExpiresAt <= nowUnix
 	}
 	return true
+}
+
+func isNegativeImageStatus(status int) bool {
+	return status == http.StatusNotFound || (status >= 500 && status <= 599)
 }
 
 func (c *imageDiskCache) paths(key string) imageCachePaths {
@@ -1133,6 +1332,9 @@ func (w *imageCacheWriteCloser) commit() {
 		w.cache.setCachedMeta(w.keyHash, w.meta, w.cache.now())
 		w.cache.indexAdd(w.keyHash, w.written)
 		w.cache.stores.Add(1)
+		if w.meta.Source == imageCacheSourcePrefetch {
+			w.cache.prefetchNew.Add(1)
+		}
 		w.cache.cleanupMu.Lock()
 		w.cache.enforceLimitLocked()
 		w.cache.cleanupMu.Unlock()

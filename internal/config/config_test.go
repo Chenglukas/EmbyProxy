@@ -2,6 +2,27 @@ package config
 
 import "testing"
 
+func TestLoadRejectsInvalidPortAndEmptyDBPathFallsBack(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("PORT", "70000")
+	if _, err := Load(); err == nil {
+		t.Fatal("Load() accepted out-of-range PORT")
+	}
+	t.Setenv("PORT", "not-a-port")
+	if _, err := Load(); err == nil {
+		t.Fatal("Load() accepted non-numeric PORT")
+	}
+	t.Setenv("PORT", "8788")
+	t.Setenv("DB_PATH", "   ")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Port != 8788 || cfg.DBPath == "" {
+		t.Fatalf("cfg = %+v, want explicit port and default DB path", cfg)
+	}
+}
+
 func TestLoadServerName(t *testing.T) {
 	t.Chdir(t.TempDir())
 	for _, tt := range []struct {

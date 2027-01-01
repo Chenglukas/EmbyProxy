@@ -4,6 +4,7 @@ package proxy
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -177,17 +178,17 @@ func splicePump(src, dst *net.TCPConn, want int64) (int64, error) {
 				if errors.Is(pollErr, os.ErrDeadlineExceeded) {
 					return total + sent, errSpliceWriteStall
 				}
-				return total + sent, pollErr
+				return total + sent, fmt.Errorf("%w: %v", errSpliceClientWrite, pollErr)
 			}
 			if m < 0 {
 				switch writeErr {
 				case unix.EINTR, unix.EAGAIN:
 					continue
 				}
-				return total + sent, writeErr
+				return total + sent, fmt.Errorf("%w: %v", errSpliceClientWrite, writeErr)
 			}
 			if m == 0 {
-				return total + sent, nil
+				return total + sent, fmt.Errorf("%w: %v", errSpliceClientWrite, io.ErrClosedPipe)
 			}
 			sent += m
 			if m > maxOut {

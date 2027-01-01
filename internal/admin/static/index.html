@@ -2221,7 +2221,7 @@ body.modal-open { overflow: hidden; }
                   <b id="imageCacheEntries">--</b>
                 </div>
                 <div class="cache-metric">
-                  <span>命中率</span>
+          <span>真实命中率</span>
                   <b id="imageCacheHitRate">--</b>
                 </div>
                 <div class="cache-metric">
@@ -3560,7 +3560,14 @@ async function deleteSelected() {
   if (!confirm(`确认删除选中的 ${selectedNodes.size} 个节点？`)) return;
   const r = await api('batchDelete', { names: [...selectedNodes] });
   if (r.ok) { selectedNodes.clear(); updateSelBar(); toast('已删除', 'ok'); await loadNodes(); }
-  else toast('删除失败: ' + r.error, 'err');
+  else {
+    if (Array.isArray(r.deleted) && r.deleted.length) {
+      for (const name of r.deleted) selectedNodes.delete(name);
+      updateSelBar();
+      await loadNodes();
+    }
+    toast('删除失败: ' + (r.error || '未知错误'), 'err');
+  }
 }
 
 async function toggleFav(name) {
@@ -4354,11 +4361,24 @@ function renderImageCacheStats(cache) {
   if (hitRateEl) {
     const hits = Number(cache.hits || 0);
     const misses = Number(cache.misses || 0);
-    hitRateEl.textContent = (hits + misses) > 0
-      ? `${(Number(cache.hitRate || 0) * 100).toFixed(1)}%（${formatCacheNumber(hits)}/${formatCacheNumber(hits + misses)}）`
-      : '--';
+    const negativeHits = Number(cache.negativeHits || 0);
+    const positiveHits = cache.positiveHits != null ? Number(cache.positiveHits) : Math.max(0, hits - negativeHits);
+    const positiveRate = cache.positiveHitRate != null
+      ? Number(cache.positiveHitRate)
+      : ((positiveHits + misses) > 0 ? positiveHits / (positiveHits + misses) : 0);
+    const parts = [];
+    if ((positiveHits + misses) > 0) {
+      parts.push(`${(positiveRate * 100).toFixed(1)}%（${formatCacheNumber(positiveHits)}/${formatCacheNumber(positiveHits + misses)}）`);
+    }
+    if (negativeHits > 0) parts.push(`负缓存命中 ${formatCacheNumber(negativeHits)}`);
+    if (Number(cache.prefetchHits || 0) > 0) parts.push(`预取命中 ${formatCacheNumber(cache.prefetchHits)}`);
+    hitRateEl.textContent = parts.length ? parts.join(' · ') : '--';
   }
-  if (savedEl) savedEl.textContent = formatBytes(cache.servedBytes);
+  if (savedEl) {
+    savedEl.textContent = Number(cache.prefetchStores || 0) > 0
+      ? `${formatBytes(cache.servedBytes)} · 预取写入 ${formatCacheNumber(cache.prefetchStores)}`
+      : formatBytes(cache.servedBytes);
+  }
   if (evictedEl) {
     evictedEl.textContent = `${formatCacheNumber(cache.evicted)} 项 / ${formatBytes(cache.evictedByte)}`;
   }
@@ -4686,11 +4706,25 @@ async function loadTgChats() {
       box.innerHTML = '<div class="tg-chat-empty">还没有会话：先在 Telegram 里给这个 bot 发一条 /start，再点一次「读取最近会话」</div>';
       return;
     }
-    box.innerHTML = chats.map(c => `<button type="button" class="tg-chat-item" onclick="pickTgChat('${attr(c.id)}')">
-        <span class="mono">${esc(c.id)}</span>
-        <span class="tg-chat-title">${esc(c.title || '')}</span>
-        <span class="tg-chat-type">${esc(c.type || '')}</span>
-      </button>`).join('');
+    box.textContent = '';
+    for (const c of chats) {
+      const chatId = String(c.id == null ? '' : c.id);
+      const btnEl = document.createElement('button');
+      btnEl.type = 'button';
+      btnEl.className = 'tg-chat-item';
+      const idSpan = document.createElement('span');
+      idSpan.className = 'mono';
+      idSpan.textContent = chatId;
+      const titleSpan = document.createElement('span');
+      titleSpan.className = 'tg-chat-title';
+      titleSpan.textContent = String(c.title || '');
+      const typeSpan = document.createElement('span');
+      typeSpan.className = 'tg-chat-type';
+      typeSpan.textContent = String(c.type || '');
+      btnEl.append(idSpan, titleSpan, typeSpan);
+      btnEl.addEventListener('click', () => pickTgChat(chatId));
+      box.appendChild(btnEl);
+    }
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = '读取最近会话'; }
   }

@@ -22,6 +22,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 
 	"embyproxy/internal/memlimit"
@@ -86,6 +87,9 @@ var effectiveKnown atomic.Bool
 
 func init() {
 	size := envBufferSize()
+	if limit := maxSafeBufferSize(); size > limit {
+		size = limit
+	}
 	requested.Store(int64(size))
 	effective, known := probeEffective(size)
 	currentSize.Store(int64(effective))
@@ -102,6 +106,21 @@ func envBufferSize() int {
 		return defaultBufferSize()
 	}
 	return kb << 10
+}
+
+// EnvOverrideKB reports a valid explicit PROXY_SOCKET_BUFFER_KB setting. Startup
+// uses this to avoid overwriting the operator's environment choice with a
+// saved/default database value.
+func EnvOverrideKB() (int, bool) {
+	raw := strings.TrimSpace(os.Getenv("PROXY_SOCKET_BUFFER_KB"))
+	if raw == "" {
+		return 0, false
+	}
+	kb, err := strconv.Atoi(raw)
+	if err != nil || kb < 0 {
+		return 0, false
+	}
+	return kb, true
 }
 
 // BufferSize reports the active per-socket buffer size in bytes, already clamped

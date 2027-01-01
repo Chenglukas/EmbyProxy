@@ -241,6 +241,7 @@ func TestKnownSourceDoesNotChangeNonStreamRequests(t *testing.T) {
 				}
 				_, _ = io.Copy(io.Discard, res.Body)
 				_ = res.Body.Close()
+				h.progressAsyncWG.Wait()
 			}
 			if len(captured) != 2 || captured[0].URL.String() != captured[1].URL.String() || !reflect.DeepEqual(captured[0].Header, captured[1].Header) {
 				t.Fatalf("historical identity changed a non-stream request: %v", captured)

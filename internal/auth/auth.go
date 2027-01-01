@@ -51,6 +51,7 @@ type Checker struct {
 	store       *storage.Store
 	authStateMu sync.RWMutex
 	mu          sync.Mutex
+	persistMu   sync.Mutex
 	totpMu      sync.Mutex
 	tokenFails  failureRecords
 	totpFails   failureRecords

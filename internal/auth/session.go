@@ -34,15 +34,30 @@ func (c *Checker) createSession() (Session, error) {
 	if err != nil {
 		return Session{}, err
 	}
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+	now := c.currentTime()
 	c.mu.Lock()
-	c.cleanupSessionsLocked(c.currentTime())
-	c.sessions[session.Key] = sessionRecord{
+	next := cloneSessionsLocked(c.sessions)
+	for key, record := range next {
+		if !now.Before(record.ExpiresAt) {
+			delete(next, key)
+		}
+	}
+	next[session.Key] = sessionRecord{
 		ExpiresAt: session.ExpiresAt,
 		FamilyKey: session.Key,
 		Active:    true,
 	}
 	c.mu.Unlock()
-	c.persistSessions()
+	// Persist before publishing the new session. If the write fails the login
+	// fails too, instead of handing out a cookie that vanishes on restart.
+	if err := c.writePersistedSessions(next); err != nil {
+		return Session{}, err
+	}
+	c.mu.Lock()
+	c.sessions = next
+	c.mu.Unlock()
 	return session, nil
 }
 
@@ -58,74 +73,90 @@ func (c *Checker) newSession() (Session, error) {
 	}, nil
 }
 
-func (c *Checker) replaceAllSessionsWith(session Session, familyKey string) {
+func (c *Checker) replaceAllSessionsWith(session Session, familyKey string) error {
 	c.ensureSessionsRestored()
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
 	now := c.currentTime()
 	c.mu.Lock()
-	for key, record := range c.sessions {
+	next := cloneSessionsLocked(c.sessions)
+	for key, record := range next {
 		if record.FamilyKey == familyKey {
 			if record.ExpiresAt.Before(session.ExpiresAt) {
 				record.ExpiresAt = session.ExpiresAt
 			}
 		} else if !now.Before(record.ExpiresAt) {
-			delete(c.sessions, key)
+			delete(next, key)
 			continue
 		}
 		record.Active = false
-		c.sessions[key] = record
+		next[key] = record
 	}
-	c.sessions[session.Key] = sessionRecord{
+	next[session.Key] = sessionRecord{
 		ExpiresAt: session.ExpiresAt,
 		FamilyKey: familyKey,
 		Active:    true,
 	}
+	c.mu.Unlock()
+	if err := c.writePersistedSessions(next); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.sessions = next
 	c.setups = map[string]pendingSetup{}
 	c.mu.Unlock()
-	c.persistSessions()
+	return nil
 }
 
-func (c *Checker) Logout(r *http.Request) {
+func (c *Checker) Logout(r *http.Request) error {
 	if c == nil || r == nil {
-		return
+		return nil
 	}
 	cookie, err := r.Cookie(SessionCookieName)
 	if err != nil || strings.TrimSpace(cookie.Value) == "" {
-		return
+		return nil
 	}
 	c.ensureSessionsRestored()
 	key := tokenHash(cookie.Value)
 	c.authStateMu.Lock()
 	defer c.authStateMu.Unlock()
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
 
 	c.mu.Lock()
-	record, ok := c.sessions[key]
-	if !ok || !c.currentTime().Before(record.ExpiresAt) {
-		delete(c.sessions, key)
-		for setupID, setup := range c.setups {
-			if setup.SessionKey == key {
+	next := cloneSessionsLocked(c.sessions)
+	record, ok := next[key]
+	revokedFamily := ""
+	if ok && c.currentTime().Before(record.ExpiresAt) {
+		revokedFamily = record.FamilyKey
+		for sessionKey, current := range next {
+			if current.FamilyKey != revokedFamily {
+				continue
+			}
+			current.Active = false
+			next[sessionKey] = current
+		}
+	} else {
+		delete(next, key)
+	}
+	c.mu.Unlock()
+	// Durable-first: only report logout success after the revocation is stored.
+	if err := c.writePersistedSessions(next); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.sessions = next
+	for setupID, setup := range c.setups {
+		if revokedFamily != "" {
+			if setupRecord, exists := next[setup.SessionKey]; exists && setupRecord.FamilyKey == revokedFamily {
 				delete(c.setups, setupID)
 			}
-		}
-		c.mu.Unlock()
-		c.persistSessions()
-		return
-	}
-	familyKey := record.FamilyKey
-	for sessionKey, current := range c.sessions {
-		if current.FamilyKey != familyKey {
-			continue
-		}
-		current.Active = false
-		c.sessions[sessionKey] = current
-	}
-	for setupID, setup := range c.setups {
-		setupRecord, exists := c.sessions[setup.SessionKey]
-		if exists && setupRecord.FamilyKey == familyKey {
+		} else if setup.SessionKey == key {
 			delete(c.setups, setupID)
 		}
 	}
 	c.mu.Unlock()
-	c.persistSessions()
+	return nil
 }
 
 func (c *Checker) checkSession(r *http.Request) Result {

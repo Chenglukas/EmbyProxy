@@ -69,6 +69,8 @@ type NodeSummary struct {
 	LastPlayedTS  int64        `json:"lastPlayedTs"`
 	FetchedAt     int64        `json:"fetchedAt"`
 	Error         string       `json:"error,omitempty"`
+	Truncated     bool         `json:"truncated,omitempty"`
+	ResumeError   string       `json:"resumeError,omitempty"`
 }
 
 // Empty reports whether the window holds no playback at all.
@@ -151,7 +153,10 @@ func ParseEmbyTime(value string) (int64, bool) {
 	// Emby sometimes emits a timestamp without a zone. Treating that as UTC
 	// would shift every entry by the server's offset (8h here) and drop items
 	// near the window boundary, so interpret it in the configured zone.
-	naive := []string{"2006-01-02T15:04:05", "2006-01-02 15:04:05"}
+	naive := []string{
+		"2006-01-02T15:04:05", "2006-01-02 15:04:05",
+		"2006-01-02T15:04:05.999999999", "2006-01-02 15:04:05.999999999",
+	}
 	for _, layout := range naive {
 		if ts, err := time.ParseInLocation(layout, value, localtime.Location()); err == nil {
 			return ts.UnixMilli(), true
@@ -215,12 +220,14 @@ func (c *Client) playbackSummaryRange(ctx context.Context, user, pass string, da
 	out.User = sess.UserName
 	out.DeviceID = sess.DeviceID
 	out.Profile = c.Identity().Profile
+	defer c.LogoutSession(context.WithoutCancel(ctx), sess.Token)
 
-	played, errText := c.playedItems(ctx, sess, from, to)
+	played, errText, truncated := c.playedItems(ctx, sess, from, to)
 	if errText != "" {
 		out.Error = errText
 		return out
 	}
+	out.Truncated = truncated
 	// Statistics cover every item in the window; the capped list is only what
 	// a report renders, so trimming it must never distort the counts.
 	for _, item := range played {
@@ -235,7 +242,9 @@ func (c *Client) playbackSummaryRange(ctx context.Context, user, pass string, da
 		played = played[:summaryOutputLimit]
 	}
 	out.Items = played
-	out.Resume = c.resumeItems(ctx, sess)
+	resume, resumeErr := c.resumeItems(ctx, sess)
+	out.Resume = resume
+	out.ResumeError = resumeErr
 	return out
 }
 
@@ -243,11 +252,12 @@ func (c *Client) playbackSummaryRange(ctx context.Context, user, pass string, da
 // is paged until the window is exhausted so a busy account does not lose
 // entries past the first page; items without a LastPlayedTS cannot be placed in
 // the window and are dropped rather than passing as "recent".
-func (c *Client) playedItems(ctx context.Context, sess Session, from, to time.Time) ([]PlayedItem, string) {
+func (c *Client) playedItems(ctx context.Context, sess Session, from, to time.Time) ([]PlayedItem, string, bool) {
 	fromMs, toMs := from.UnixMilli(), to.UnixMilli()
 	out := make([]PlayedItem, 0, 16)
 	seen := map[string]bool{}
 	const maxItems = 5000
+	exhausted := false
 	for start := 0; start < maxItems; start += summaryItemLimit {
 		query := url.Values{}
 		query.Set("Recursive", "true")
@@ -260,10 +270,10 @@ func (c *Client) playedItems(ctx context.Context, sess Session, from, to time.Ti
 		query.Set("IncludeItemTypes", "Movie,Episode,Video,MusicVideo,Audio,AudioBook")
 		code, payload, err := c.Request(ctx, http.MethodGet, UserItemsPath(sess.UserID), query, sess.Token, nil, "")
 		if err != nil {
-			return nil, "读取播放记录失败: " + err.Error()
+			return nil, "读取播放记录失败: " + err.Error(), false
 		}
 		if code < 200 || code > 299 {
-			return nil, "读取播放记录返回 HTTP " + strconv.Itoa(code) + ": " + Excerpt(payload)
+			return nil, "读取播放记录返回 HTTP " + strconv.Itoa(code) + ": " + Excerpt(payload), false
 		}
 		page := gjson.GetBytes(payload, "Items").Array()
 		hitOld := false
@@ -308,22 +318,26 @@ func (c *Client) playedItems(ctx context.Context, sess Session, from, to time.Ti
 			out = append(out, item)
 		}
 		if len(page) < summaryItemLimit || (hitOld && sortedDesc) {
+			exhausted = true
 			break
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].LastPlayedTS > out[j].LastPlayedTS })
-	return out, ""
+	return out, "", !exhausted
 }
 
 // resumeItems lists what the account is in the middle of watching.
-func (c *Client) resumeItems(ctx context.Context, sess Session) []PlayedItem {
+func (c *Client) resumeItems(ctx context.Context, sess Session) ([]PlayedItem, string) {
 	query := url.Values{}
 	query.Set("Limit", "8")
 	query.Set("Fields", "UserData,RunTimeTicks,SeriesName")
 	query.Set("MediaTypes", "Video")
 	code, payload, err := c.Request(ctx, http.MethodGet, UserItemsPath(sess.UserID)+"/Resume", query, sess.Token, nil, "")
-	if err != nil || code < 200 || code > 299 {
-		return nil
+	if err != nil {
+		return nil, "读取继续观看失败: " + err.Error()
+	}
+	if code < 200 || code > 299 {
+		return nil, "读取继续观看返回 HTTP " + strconv.Itoa(code) + ": " + Excerpt(payload)
 	}
 	out := make([]PlayedItem, 0, 8)
 	for _, raw := range gjson.GetBytes(payload, "Items").Array() {
@@ -345,7 +359,7 @@ func (c *Client) resumeItems(ctx context.Context, sess Session) []PlayedItem {
 		}
 		out = append(out, item)
 	}
-	return out
+	return out, ""
 }
 
 // Excerpt trims a response body for error messages.

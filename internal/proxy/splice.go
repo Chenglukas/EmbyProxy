@@ -68,6 +68,10 @@ func spliceEnabled() bool {
 var (
 	errSpliceIdle       = errors.New("splice read idle")
 	errSpliceWriteStall = errors.New("splice write stall")
+	// errSpliceClientWrite marks a failure on the downstream (client) socket.
+	// Such a stream must never trigger an upstream ranged retry: the client is
+	// gone or stopped reading, and re-fetching the tail is wasted work.
+	errSpliceClientWrite = errors.New("splice client write failed")
 )
 
 // spliceSupported (declared per platform) is the compile-time gate: on Windows
@@ -367,8 +371,19 @@ func (h *Handler) trySpliceResponse(w http.ResponseWriter, r *http.Request, res 
 		return stats, true
 	}
 	if clientTCP == nil {
-		copied, _ := io.CopyN(clientConn, res.Body, res.ContentLength-int64(n))
-		return bodyCopyStats{readBytes: int64(n) + copied, writeBytes: int64(n) + copied}, true
+		copied, copyErr := io.CopyN(clientConn, res.Body, res.ContentLength-int64(n))
+		stats := bodyCopyStats{readBytes: int64(n) + copied, writeBytes: int64(n) + copied}
+		if copyErr != nil {
+			SetAccessLogField(requestContext(r), "spliceCopyError", copyErr.Error())
+			if h.log != nil {
+				h.log.Warn("copy", "splice fallback copy failed", map[string]any{
+					"event": "spliceFailed", "uri": r.URL.Path, "bytes": stats.writeBytes,
+					"error": copyErr.Error(), "total": res.ContentLength,
+				})
+			}
+		}
+		setSpliceSummaryFields(r, started, stats)
+		return stats, true
 	}
 	{
 		SetAccessLogField(requestContext(r), "streamCopyMode", "splice")
@@ -390,7 +405,7 @@ func (h *Handler) trySpliceResponse(w http.ResponseWriter, r *http.Request, res 
 		}
 	}
 	var tailErr error
-	if writeErr != nil && !errors.Is(writeErr, errSpliceWriteStall) && res.ContentLength > stats.writeBytes {
+	if writeErr != nil && !errors.Is(writeErr, errSpliceWriteStall) && !errors.Is(writeErr, errSpliceClientWrite) && res.ContentLength > stats.writeBytes {
 		// Release the failed connection before acquiring another pool slot.
 		closeResponseBody(res)
 		// Upstream stalled mid-stream: keep the same client socket and fetch the
@@ -420,7 +435,23 @@ func (h *Handler) trySpliceResponse(w http.ResponseWriter, r *http.Request, res 
 			"total": res.ContentLength,
 		})
 	}
+	setSpliceSummaryFields(r, started, stats)
 	return stats, true
+}
+
+func setSpliceSummaryFields(r *http.Request, started time.Time, stats bodyCopyStats) {
+	if r == nil {
+		return
+	}
+	ctx := r.Context()
+	elapsed := time.Since(started)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	SetAccessLogField(ctx, "copyMs", elapsed.Milliseconds())
+	if elapsed > 0 && stats.writeBytes > 0 {
+		SetAccessLogField(ctx, "throughputBps", stats.writeBytes*int64(time.Second)/int64(elapsed))
+	}
 }
 
 // CopyBuffer returns either side's error. Only an upstream failure is retryable.

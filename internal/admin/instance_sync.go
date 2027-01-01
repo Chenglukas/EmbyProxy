@@ -593,7 +593,7 @@ func (r *syncRemote) action(ctx context.Context, action string, params map[strin
 // syncImportBatches validates every node before any import is sent. Sizes include
 // the request envelope, JSON escaping and separators, matching action/post encoding.
 func syncImportBatches(nodes []map[string]any) ([][]map[string]any, error) {
-	const envelopeBytes = len(`{"action":"import","nodes":[]}`)
+	const envelopeBytes = len(`{"action":"import","nodes":[],"preserveLocal":true}`)
 	var batches [][]map[string]any
 	start, size := 0, envelopeBytes
 	for i, node := range nodes {
@@ -665,7 +665,7 @@ func (r *syncRemote) syncNodes(ctx context.Context, src syncSource, opts syncOpt
 		return err
 	}
 	for _, batch := range batches {
-		data, err := r.action(ctx, "import", map[string]any{"nodes": batch})
+		data, err := r.action(ctx, "import", map[string]any{"nodes": batch, "preserveLocal": true})
 		if err != nil {
 			return err
 		}

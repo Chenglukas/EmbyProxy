@@ -1561,6 +1561,7 @@ func TestHandleNodeRoutesDirectExternalPlaybackActionToPlaybackActionClient(t *t
 	if res.StatusCode != http.StatusNoContent {
 		t.Fatalf("status = %d, want %d", res.StatusCode, http.StatusNoContent)
 	}
+	h.progressAsyncWG.Wait()
 	if actionCalls != 1 {
 		t.Fatalf("playback action upstream calls = %d, want 1", actionCalls)
 	}
@@ -2359,6 +2360,7 @@ func TestHandleMediaProxySkipsRangeFieldsForProgressAccessLog(t *testing.T) {
 		t.Fatalf("handleMediaProxy() error = %v", err)
 	}
 	_ = res.Body.Close()
+	h.progressAsyncWG.Wait()
 	if actionCalls != 1 {
 		t.Fatalf("playback action upstream calls = %d, want 1", actionCalls)
 	}
@@ -2400,6 +2402,7 @@ func TestHandleMediaProxyThrottlesProgressWithOptionalEmbyPrefix(t *testing.T) {
 					t.Fatalf("status = %d, want %d", res.StatusCode, http.StatusNoContent)
 				}
 			}
+			h.progressAsyncWG.Wait()
 			if actionCalls != 1 {
 				t.Fatalf("playback action upstream calls = %d, want 1", actionCalls)
 			}
@@ -2443,6 +2446,7 @@ func TestServeHTTPLogsThrottledPlaybackProgressDuration(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	sendPlaybackAction("/emby/Sessions/Playing/Progress", `{"ItemId":"item-1","PlaySessionId":"play-session-1","PositionTicks":300000,"IsPaused":false}`)
 
+	h.progressAsyncWG.Wait()
 	if actionCalls != 2 {
 		t.Fatalf("playback action upstream calls = %d, want 2", actionCalls)
 	}
@@ -2509,6 +2513,7 @@ func TestServeHTTPTracksConcurrentPlaybackSessionsWithoutQuerySessionID(t *testi
 	send("/emby/Sessions/Playing/Progress", "play-1", 300_000)
 	send("/emby/Sessions/Playing/Progress", "play-2", 400_000)
 
+	h.progressAsyncWG.Wait()
 	if actionCalls != 4 {
 		t.Fatalf("playback action upstream calls = %d, want 4 with both Progress requests forwarded", actionCalls)
 	}
@@ -2560,6 +2565,7 @@ func TestServeHTTPForwardsProgressForDifferentNodesSharingDevice(t *testing.T) {
 	send("node-b", "session-b")
 	send("node-a", "session-a")
 
+	h.progressAsyncWG.Wait()
 	if actionCalls != 2 {
 		t.Fatalf("playback action upstream calls = %d, want 2 with only the repeated node-a progress throttled", actionCalls)
 	}

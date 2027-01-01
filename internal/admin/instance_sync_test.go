@@ -141,6 +141,45 @@ func TestInstanceSyncPreviewAndApply(t *testing.T) {
 	}
 }
 
+func TestInstanceSyncPreservesTargetLocalNodeSettings(t *testing.T) {
+	ctx := context.Background()
+	source := newAuthTestHandler(t, config.Config{AdminToken: syncTestSourceToken})
+	remote, remoteURL := newSyncTestRemote(t)
+
+	mustDispatch(t, remote, "import", map[string]any{"nodes": []any{map[string]any{
+		"name": "n1", "target": "https://media.example.com", "note": "old note",
+		"directPlay": "smart", "keepaliveUser": "local-user", "keepalivePass": "local-pass",
+		"keepaliveRules": []any{map[string]any{
+			"id": "rule-login", "kind": "login", "enabled": true, "mode": "daily",
+			"everyDays": 1, "at": "08:00",
+		}},
+	}}})
+	mustDispatch(t, source, "import", map[string]any{"nodes": []any{map[string]any{
+		"name": "n1", "target": "https://media.example.com", "note": "new note",
+	}}})
+	id := addSyncTestTarget(t, source, "remote", remoteURL+"/admin/", syncTestRemoteToken)
+	result := syncTestResult(t, source, "sync.run", map[string]any{"ids": []any{id}})
+	if !result.OK {
+		t.Fatalf("sync.run failed: %+v", result)
+	}
+	node, err := remote.store.GetNode(ctx, "admin", "n1")
+	if err != nil || node == nil {
+		t.Fatalf("get synced node: %v %+v", err, node)
+	}
+	if node.Note != "new note" {
+		t.Fatalf("exported field note = %q, want updated", node.Note)
+	}
+	if node.DirectPlay != storage.DirectPlaySmart {
+		t.Fatalf("target directPlay was overwritten to %q", node.DirectPlay)
+	}
+	if node.KeepaliveUser != "local-user" || node.KeepalivePass != "local-pass" {
+		t.Fatalf("target keepalive credentials were overwritten: user=%q passSet=%t", node.KeepaliveUser, node.KeepalivePass != "")
+	}
+	if len(node.KeepaliveRules) != 1 || node.KeepaliveRules[0].ID != "rule-login" || !node.KeepaliveRules[0].Enabled {
+		t.Fatalf("target keepalive rules were overwritten: %+v", node.KeepaliveRules)
+	}
+}
+
 func TestInstanceSyncUnconfiguredSourcePreservesRemoteSettings(t *testing.T) {
 	source := newAuthTestHandler(t, config.Config{AdminToken: syncTestSourceToken})
 	remote, remoteURL := newSyncTestRemote(t)

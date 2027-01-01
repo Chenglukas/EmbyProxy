@@ -2,6 +2,8 @@ package config
 
 import (
 	"bufio"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -44,12 +46,27 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	_ = loadDotEnv(filepath.Join(cwd, ".env"))
+	if err := loadDotEnv(filepath.Join(cwd, ".env")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Config{}, fmt.Errorf("load .env: %w", err)
+	}
+	defaultDBPath := filepath.Join(cwd, "data", "proxy.db")
+	dbPath := strings.TrimSpace(envString("DB_PATH", defaultDBPath))
+	if dbPath == "" {
+		dbPath = defaultDBPath
+	}
+	port := 8787
+	if raw := strings.TrimSpace(os.Getenv("PORT")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 65535 {
+			return Config{}, fmt.Errorf("PORT 必须是 1~65535 的整数，当前为 %q", raw)
+		}
+		port = n
+	}
 	cfg := Config{
 		CWD:              cwd,
 		ServerName:       strings.TrimSpace(os.Getenv("SERVER_NAME")),
-		DBPath:           envString("DB_PATH", filepath.Join(cwd, "data", "proxy.db")),
-		Port:             envInt("PORT", 8787),
+		DBPath:           dbPath,
+		Port:             port,
 		AdminToken:       os.Getenv("ADMIN_TOKEN"),
 		Admin2FADisabled: envBool("ADMIN_2FA_DISABLED", false),
 		Defaults: Defaults{

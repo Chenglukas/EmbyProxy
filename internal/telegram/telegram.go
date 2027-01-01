@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -74,6 +75,54 @@ func (s *Service) Send(ctx context.Context, cfg storage.TGConfig, text string) e
 		}
 		if err := s.sendChunk(ctx, cfg, chunk, i+1); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// sendResumable sends a scheduled message chunk by chunk and persists how many
+// leading chunks Telegram already accepted. After a transient failure part-way
+// through a long report, the next scheduler tick resumes at the first unsent
+// chunk instead of delivering the prefix again.
+func (s *Service) sendResumable(ctx context.Context, cfg storage.TGConfig, text, progressKey string) error {
+	token := strings.TrimSpace(cfg.Token)
+	chat := strings.TrimSpace(cfg.Chat)
+	if token == "" || chat == "" {
+		return errors.New("Bot Token 或 Chat ID 未配置")
+	}
+	if strings.TrimSpace(text) == "" {
+		return errors.New("消息内容为空")
+	}
+	text = withServerRemark(cfg.ServerRemark, text)
+	chunks := splitTelegramMessage(text, telegramMessageLimit)
+	start := 0
+	if progressKey != "" && s.store != nil {
+		raw, ok, err := s.store.KV().Get(ctx, progressKey)
+		if err != nil {
+			return fmt.Errorf("读取发送进度失败：%w", err)
+		}
+		if ok {
+			start = int(int64Value(raw))
+		}
+	}
+	if start < 0 {
+		start = 0
+	}
+	if start > len(chunks) {
+		start = len(chunks)
+	}
+	for i := start; i < len(chunks); i++ {
+		chunk := chunks[i]
+		if len(chunk) == 0 {
+			continue
+		}
+		if err := s.sendChunk(ctx, cfg, chunk, i+1); err != nil {
+			return err
+		}
+		if progressKey != "" && s.store != nil {
+			if err := s.store.KV().Put(ctx, progressKey, strconv.Itoa(i+1)); err != nil {
+				return fmt.Errorf("保存发送进度失败：%w", err)
+			}
 		}
 	}
 	return nil
@@ -173,6 +222,9 @@ func (s *Service) sendChunk(ctx context.Context, cfg storage.TGConfig, text stri
 	}
 	defer res.Body.Close()
 	if res.StatusCode >= 200 && res.StatusCode < 300 {
+		// Drain a bounded amount so net/http can reuse the keep-alive connection.
+		// The message is already accepted; a drain error must not trigger a resend.
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
 		return nil
 	}
 	var payload struct {
@@ -226,6 +278,9 @@ func (s *Service) GetMe(ctx context.Context, cfg storage.TGConfig) (BotInfo, err
 	if code < 200 || code > 299 {
 		return BotInfo{}, apiError(code, payload)
 	}
+	if !gjson.GetBytes(payload, "ok").Bool() || !gjson.GetBytes(payload, "result").Exists() {
+		return BotInfo{}, errors.New("Telegram getMe 返回内容无效")
+	}
 	result := gjson.GetBytes(payload, "result")
 	return BotInfo{
 		ID:       result.Get("id").Int(),
@@ -261,7 +316,7 @@ func (s *Service) RecentChats(ctx context.Context, cfg storage.TGConfig) ([]Chat
 				continue
 			}
 			id := chat.Get("id").String()
-			if id == "" || seen[id] {
+			if !telegramChatIDRE.MatchString(id) || seen[id] {
 				continue
 			}
 			seen[id] = true
@@ -280,6 +335,8 @@ func (s *Service) RecentChats(ctx context.Context, cfg storage.TGConfig) ([]Chat
 	}
 	return out, nil
 }
+
+var telegramChatIDRE = regexp.MustCompile(`^-?[0-9]+$`)
 
 // callAPI issues one Bot API call and returns status plus body.
 func (s *Service) callAPI(ctx context.Context, cfg storage.TGConfig, method string, query map[string]any) (int, []byte, error) {
@@ -312,7 +369,10 @@ func (s *Service) callAPI(ctx context.Context, cfg storage.TGConfig, method stri
 		return 0, nil, fmt.Errorf("连接 Telegram 失败：%v（检查服务器能否访问 %s）", err, apiBase(cfg))
 	}
 	defer res.Body.Close()
-	payload, _ := io.ReadAll(io.LimitReader(res.Body, 256<<10))
+	payload, err := io.ReadAll(io.LimitReader(res.Body, 256<<10))
+	if err != nil {
+		return res.StatusCode, nil, fmt.Errorf("读取 Telegram 响应失败：%v", err)
+	}
 	return res.StatusCode, payload, nil
 }
 
@@ -604,15 +664,26 @@ func (s *Service) CheckAndSendReport(ctx context.Context) error {
 	}
 	kv := s.store.KV()
 	cntKey := "report:cnt:" + day
-	cnt := int64Value(mustKVGet(ctx, kv, cntKey))
-	if cnt >= 1 {
+	cntRaw, err := kvGetChecked(ctx, kv, cntKey)
+	if err != nil {
+		s.log.Warn("telegram", "report state read failed", map[string]any{"event": "reportStateReadFailed", "key": cntKey, "error": err.Error()})
+		return err
+	}
+	cntState := strings.TrimSpace(cntRaw)
+	resumeKey := cntKey + ":chunk"
+	if cntState != "" && cntState != "sending" {
 		return nil
 	}
 	days := cfg.ReportDaysOrDefault()
 	// The cadence is tracked per window length, so switching 7 -> 30 days does
 	// not stay suppressed by the previous window's last send day.
 	lastKey := "report:lastDay:" + strconv.Itoa(days)
-	lastDay := strings.TrimSpace(mustKVGet(ctx, kv, lastKey))
+	lastDayRaw, err := kvGetChecked(ctx, kv, lastKey)
+	if err != nil {
+		s.log.Warn("telegram", "report state read failed", map[string]any{"event": "reportStateReadFailed", "key": lastKey, "error": err.Error()})
+		return err
+	}
+	lastDay := strings.TrimSpace(lastDayRaw)
 	// A 7-day report is a weekly push, a 30-day report a monthly one: without
 	// this gate the scheduler would send a "近 7 天" digest every morning.
 	if days > 1 && !reportDue(day, days, lastDay) {
@@ -622,12 +693,50 @@ func (s *Service) CheckAndSendReport(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := s.Send(ctx, cfg, text); err != nil {
+	if cntState == "sending" {
+		// A previous tick already claimed today's report. Resume only when at
+		// least one chunk was durably recorded; a claim without progress means
+		// the process died around the first send, so stay at-most-once.
+		progress, readErr := kvGetChecked(ctx, kv, resumeKey)
+		if readErr != nil {
+			return readErr
+		}
+		if strings.TrimSpace(progress) == "" {
+			return nil
+		}
+	} else {
+		// Persist an at-most-once claim before touching Telegram. If the send
+		// definitely fails before any chunk is accepted the claim is released.
+		if err := kv.Put(ctx, cntKey, "sending"); err != nil {
+			return fmt.Errorf("telegram report claim: %w", err)
+		}
+		if err := kv.Put(ctx, resumeKey, "0"); err != nil {
+			_ = kv.Delete(ctx, cntKey)
+			return fmt.Errorf("telegram report chunk state: %w", err)
+		}
+	}
+	// Persist an at-most-once claim before touching Telegram. If the send
+	// definitely fails the claim is released; a crash after Telegram accepted
+	// the message leaves the claim in place instead of re-sending every minute.
+	if err := s.sendResumable(ctx, cfg, text, resumeKey); err != nil {
+		progress, readErr := kvGetChecked(context.WithoutCancel(ctx), kv, resumeKey)
+		if readErr != nil || int64Value(progress) == 0 {
+			// Nothing was confirmed delivered; allow a clean retry next tick.
+			_ = kv.Delete(context.WithoutCancel(ctx), cntKey)
+			_ = kv.Delete(context.WithoutCancel(ctx), resumeKey)
+		}
 		s.log.Warn("telegram", "report send failed", map[string]any{"event": "dailyReportSendFailed", "day": day, "error": err.Error()})
 		return nil
 	}
-	_ = kv.Put(ctx, cntKey, "1")
-	_ = kv.Put(ctx, lastKey, day)
+	if err := kv.Put(ctx, cntKey, "1"); err != nil {
+		s.log.Error("telegram", "report dedup state write failed", map[string]any{"event": "reportStateWriteFailed", "key": cntKey, "error": err.Error()})
+		return err
+	}
+	if err := kv.Put(ctx, lastKey, day); err != nil {
+		s.log.Error("telegram", "report dedup state write failed", map[string]any{"event": "reportStateWriteFailed", "key": lastKey, "error": err.Error()})
+		return err
+	}
+	_ = kv.Delete(ctx, resumeKey)
 	s.log.Debug("telegram", "report sent", map[string]any{"event": "dailyReportSent", "day": day, "days": days})
 	return nil
 }
@@ -811,7 +920,12 @@ func (s *Service) CheckKeepaliveAndNotify(ctx context.Context) error {
 		}
 		kv := s.store.KV()
 		lastNotifyKey := "keepalive:last:admin:" + node.Name + ":" + day
-		lastNotifyTS := int64Value(mustKVGet(ctx, kv, lastNotifyKey))
+		lastNotifyRaw, err := kvGetChecked(ctx, kv, lastNotifyKey)
+		if err != nil {
+			s.log.Warn("telegram", "keepalive notify state read failed", map[string]any{"event": "keepaliveStateReadFailed", "node": node.Name, "key": lastNotifyKey, "error": err.Error()})
+			continue
+		}
+		lastNotifyTS := int64Value(lastNotifyRaw)
 		if lastNotifyTS > 0 && now-lastNotifyTS < 60*60000 {
 			continue
 		}
@@ -839,17 +953,31 @@ func (s *Service) CheckKeepaliveAndNotify(ctx context.Context) error {
 		}
 		digestKey := "keepalive:digest:admin:" + node.Name + ":" + day
 		digest := storage.FNV1a(strings.Join([]string{node.Name, strconv.Itoa(node.RenewDays), strconv.Itoa(node.RemindBeforeDays), strconv.FormatInt(dueTS, 10), strconv.FormatInt(lastPlayTS, 10)}, "|"))
-		prevDigest := mustKVGet(ctx, kv, digestKey)
+		prevDigest, err := kvGetChecked(ctx, kv, digestKey)
+		if err != nil {
+			s.log.Warn("telegram", "keepalive digest read failed", map[string]any{"event": "keepaliveStateReadFailed", "node": node.Name, "key": digestKey, "error": err.Error()})
+			continue
+		}
 		if node.KeepaliveChangeOnly && prevDigest == digest {
 			continue
 		}
+		// Claim before sending so a write failure after delivery cannot cause a
+		// duplicate notification on the next scheduler tick.
+		if err := kv.Put(ctx, lastNotifyKey, strconv.FormatInt(now, 10)); err != nil {
+			s.log.Warn("telegram", "keepalive notify claim failed", map[string]any{"event": "keepaliveStateWriteFailed", "node": node.Name, "key": lastNotifyKey, "error": err.Error()})
+			continue
+		}
 		if err := s.Send(ctx, cfg, strings.Join(lines, "\n")); err != nil {
+			_ = kv.Delete(ctx, lastNotifyKey)
 			s.log.Warn("telegram", "keepalive send failed", map[string]any{"event": "keepaliveSendFailed", "node": node.Name, "day": day, "error": err.Error()})
 			continue
 		}
-		_ = kv.Put(ctx, lastNotifyKey, strconv.FormatInt(now, 10))
-		_ = kv.Put(ctx, digestKey, digest)
-		_ = s.store.UpdateKeepaliveNotify(ctx, "admin", node.Name, day, notifyCount+1, day)
+		if err := kv.Put(ctx, digestKey, digest); err != nil {
+			s.log.Warn("telegram", "keepalive digest write failed", map[string]any{"event": "keepaliveStateWriteFailed", "node": node.Name, "key": digestKey, "error": err.Error()})
+		}
+		if err := s.store.UpdateKeepaliveNotify(ctx, "admin", node.Name, day, notifyCount+1, day); err != nil {
+			s.log.Warn("telegram", "keepalive notify count write failed", map[string]any{"event": "keepaliveStateWriteFailed", "node": node.Name, "error": err.Error()})
+		}
 		s.log.Debug("telegram", "keepalive sent", map[string]any{"event": "keepaliveSent", "node": node.Name, "day": day, "count": notifyCount + 1})
 	}
 	return nil
@@ -1007,6 +1135,17 @@ func mustKVGet(ctx context.Context, kv *storage.KV, key string) string {
 		return ""
 	}
 	return value
+}
+
+func kvGetChecked(ctx context.Context, kv *storage.KV, key string) (string, error) {
+	value, ok, err := kv.Get(ctx, key)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", nil
+	}
+	return value, nil
 }
 
 func int64Value(value string) int64 {

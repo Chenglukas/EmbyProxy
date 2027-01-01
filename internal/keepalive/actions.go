@@ -85,10 +85,12 @@ func (r *Runner) doLogin(ctx context.Context, node storage.Node, rule storage.Ke
 	if strings.TrimSpace(node.KeepaliveUser) == "" || node.KeepalivePass == "" {
 		return StatusFailed, "", "节点未配置保号账号或密码"
 	}
-	sess, errText := r.authenticateWith(ctx, r.clientFor(node, rule), node)
+	c := r.clientFor(node, rule)
+	sess, errText := r.authenticateWith(ctx, c, node)
 	if errText != "" {
 		return StatusFailed, "", errText
 	}
+	defer c.LogoutSession(ctx, sess.Token)
 	detail := "登录成功"
 	if sess.UserID != "" {
 		detail = "登录成功（用户 " + sess.UserID + "）"
@@ -96,7 +98,7 @@ func (r *Runner) doLogin(ctx context.Context, node storage.Node, rule storage.Ke
 	if sess.UserName != "" {
 		detail = "登录成功（" + sess.UserName + "）"
 	}
-	if note := identityNote(r.clientFor(node, rule)); note != "" {
+	if note := identityNote(c); note != "" {
 		detail += " " + note
 	}
 	return StatusOK, detail, ""
@@ -162,6 +164,7 @@ func (r *Runner) doPlay(ctx context.Context, node storage.Node, rule storage.Kee
 		return StatusFailed, "", errText
 	}
 	token := sess.Token
+	defer c.LogoutSession(ctx, token)
 
 	itemID := strings.TrimSpace(rule.ItemID)
 	var runTimeTicks int64
@@ -484,7 +487,9 @@ func (r *Runner) doCheckin(ctx context.Context, rule storage.KeepaliveRule) (str
 	if code < 200 || code > 299 {
 		detail := fmt.Sprintf("签到返回 HTTP %d: %s", code, excerpt(payload))
 		if !isProbablyEmptyBody(body) {
-			detail += fmt.Sprintf("（已发送 %s 请求体 %dB: %s）", bodyLabel, len(body), bodyPreview(body))
+			// Never echo the sent body: check-in payloads routinely carry tokens,
+			// cookies and signatures and this detail is persisted and logged.
+			detail += fmt.Sprintf("（已发送 %s 请求体 %dB）", bodyLabel, len(body))
 		}
 		return StatusFailed, "", detail
 	}

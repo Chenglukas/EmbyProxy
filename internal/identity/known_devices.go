@@ -3,11 +3,55 @@ package identity
 import (
 	"net/url"
 	"strings"
+	"time"
+)
+
+const (
+	// Client-declared device IDs are attacker-controlled. Keep the learned
+	// table bounded so a user can send unlimited unique IDs with successful
+	// requests without growing process memory forever.
+	maxSourceDeviceIDLength = 256
+	maxKnownSourcesPerNode  = 2048
+	maxKnownNodes           = 512
+	knownSourceTTL          = 7 * 24 * time.Hour
 )
 
 type knownSourceDevices struct {
-	sources map[string]bool
-	derived map[string]bool
+	sources  map[string]time.Time
+	derived  map[string]time.Time
+	lastUsed time.Time
+}
+
+func (m *Manager) rememberSourceDerivedLocked(known *knownSourceDevices, source string, now time.Time) {
+	for _, profile := range Profiles {
+		known.derived[formatDeviceID(profile, deviceHash(profile.Key, source))] = now
+	}
+}
+
+func (m *Manager) forgetSourceDerivedLocked(known *knownSourceDevices, source string) {
+	for _, profile := range Profiles {
+		delete(known.derived, formatDeviceID(profile, deviceHash(profile.Key, source)))
+	}
+}
+
+func pruneKnownSources(known *knownSourceDevices, now time.Time) {
+	if known == nil {
+		return
+	}
+	cutoff := now.Add(-knownSourceTTL)
+	for source, seen := range known.sources {
+		if seen.Before(cutoff) {
+			delete(known.sources, source)
+			for _, profile := range Profiles {
+				delete(known.derived, formatDeviceID(profile, deviceHash(profile.Key, source)))
+			}
+		}
+	}
+	for derived, seen := range known.derived {
+		if seen.Before(cutoff) {
+			delete(known.derived, derived)
+		}
+	}
 }
 
 // RememberSourceDevice records a source explicitly declared by a successful
@@ -20,6 +64,7 @@ func (m *Manager) RememberSourceDevice(node, source string) {
 	if m == nil || source == "" || node == "" {
 		return
 	}
+	now := time.Now()
 	m.knownMu.Lock()
 	defer m.knownMu.Unlock()
 	if m.knownDevices == nil {
@@ -27,19 +72,43 @@ func (m *Manager) RememberSourceDevice(node, source string) {
 	}
 	known := m.knownDevices[node]
 	if known == nil {
+		if len(m.knownDevices) >= maxKnownNodes {
+			var oldestNode string
+			var oldest time.Time
+			for candidate, entry := range m.knownDevices {
+				if oldestNode == "" || entry.lastUsed.Before(oldest) {
+					oldestNode, oldest = candidate, entry.lastUsed
+				}
+			}
+			if oldestNode != "" {
+				delete(m.knownDevices, oldestNode)
+			}
+		}
 		known = &knownSourceDevices{
-			sources: map[string]bool{},
-			derived: map[string]bool{},
+			sources: map[string]time.Time{},
+			derived: map[string]time.Time{},
 		}
 		m.knownDevices[node] = known
 	}
-	if known.sources[source] {
-		return
+	pruneKnownSources(known, now)
+	known.lastUsed = now
+	if _, exists := known.sources[source]; !exists {
+		if len(known.sources) >= maxKnownSourcesPerNode {
+			var oldestSource string
+			var oldest time.Time
+			for candidate, seen := range known.sources {
+				if oldestSource == "" || seen.Before(oldest) {
+					oldestSource, oldest = candidate, seen
+				}
+			}
+			if oldestSource != "" {
+				delete(known.sources, oldestSource)
+				m.forgetSourceDerivedLocked(known, oldestSource)
+			}
+		}
 	}
-	known.sources[source] = true
-	for _, profile := range Profiles {
-		known.derived[formatDeviceID(profile, deviceHash(profile.Key, source))] = true
-	}
+	known.sources[source] = now
+	m.rememberSourceDerivedLocked(known, source, now)
 }
 
 // KnownStreamSource returns a previously declared source matching the first
@@ -68,10 +137,19 @@ func (m *Manager) KnownStreamSource(node string, u *url.URL) (string, error) {
 		}
 	}
 	m.mu.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-knownSourceTTL)
 	m.knownMu.RLock()
 	defer m.knownMu.RUnlock()
 	known := m.knownDevices[node]
-	if known == nil || known.derived[candidate] || !known.sources[candidate] {
+	if known == nil {
+		return "", nil
+	}
+	if _, isDerived := known.derived[candidate]; isDerived {
+		return "", nil
+	}
+	seen, exists := known.sources[candidate]
+	if !exists || seen.Before(cutoff) {
 		return "", nil
 	}
 	return candidate, nil

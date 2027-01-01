@@ -57,7 +57,7 @@ func TestShouldPrintVersion(t *testing.T) {
 }
 
 func TestRequestMiddlewareWritesAccessLogByDefault(t *testing.T) {
-	log := logging.New("info", true)
+	log := logging.New("debug", true)
 	handler := requestMiddleware(log, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("ok"))
 	}))
@@ -107,7 +107,7 @@ func logField(t *testing.T, line, key string) string {
 }
 
 func TestRequestMiddlewareWritesBodyTimingAccessFields(t *testing.T) {
-	log := logging.New("info", true)
+	log := logging.New("debug", true)
 	handler := requestMiddleware(log, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		proxy.SetAccessLogField(r.Context(), "responseReadyMs", int64(5))
 		proxy.MarkAccessLogResponseBodyStart(r.Context(), time.Now())
@@ -137,7 +137,7 @@ func TestRequestMiddlewareWritesBodyTimingAccessFields(t *testing.T) {
 }
 
 func TestRequestMiddlewareKeepsClientIPWhenRequestContextIsCanceled(t *testing.T) {
-	log := logging.New("info", true)
+	log := logging.New("debug", true)
 	store, err := storage.New(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
@@ -208,7 +208,7 @@ func TestEntryRoutesSetTrafficCaptureStage(t *testing.T) {
 		t.Fatalf("SaveSystemConfig() error = %v", err)
 	}
 	mux := http.NewServeMux()
-	registerRoutes(mux, http.NotFoundHandler(), http.NotFoundHandler())
+	registerRoutes(mux, http.NotFoundHandler(), http.NotFoundHandler(), http.NotFoundHandler())
 	handler := capture.New(config.Config{CWD: cwd}, store, logging.New("silent", false)).Middleware(mux)
 
 	rootRec := httptest.NewRecorder()
@@ -240,8 +240,117 @@ func assertCaptureRouteMeta(t *testing.T, record capture.Record, mode, stage, in
 	}
 }
 
-func TestRequestMiddlewareUsesQuerylessRequestURI(t *testing.T) {
+func TestHealthzHandlerIsLightweightAndKeepsTokenCheck(t *testing.T) {
+	tests := []struct {
+		name       string
+		method     string
+		token      string
+		wantStatus int
+		wantBody   string
+	}{
+		{name: "healthy", method: http.MethodGet, token: "a-valid-admin-token", wantStatus: http.StatusOK, wantBody: "ok\n"},
+		{name: "healthy head", method: http.MethodHead, token: "a-valid-admin-token", wantStatus: http.StatusOK, wantBody: ""},
+		{name: "missing token", method: http.MethodGet, token: "", wantStatus: http.StatusInternalServerError, wantBody: "unhealthy\n"},
+		{name: "default token", method: http.MethodGet, token: "change-me-please", wantStatus: http.StatusInternalServerError, wantBody: "unhealthy\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			registerRoutes(mux, healthzHandler(config.Config{AdminToken: tt.token}), http.NotFoundHandler(), http.NotFoundHandler())
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, httptest.NewRequest(tt.method, "/healthz", nil))
+			if rec.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d", rec.Code, tt.wantStatus)
+			}
+			if rec.Body.String() != tt.wantBody {
+				t.Fatalf("body = %q, want %q", rec.Body.String(), tt.wantBody)
+			}
+			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+				t.Fatalf("Cache-Control = %q, want no-store", got)
+			}
+			if rec.Body.Len() > 16 {
+				t.Fatalf("healthz body is %d bytes, want a lightweight response", rec.Body.Len())
+			}
+		})
+	}
+
+	mux := http.NewServeMux()
+	registerRoutes(mux, healthzHandler(config.Config{AdminToken: "a-valid-admin-token"}), http.NotFoundHandler(), http.NotFoundHandler())
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/healthz", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST status = %d, want %d", rec.Code, http.StatusMethodNotAllowed)
+	}
+	if got := rec.Header().Get("Allow"); got != "GET, HEAD" {
+		t.Fatalf("Allow = %q, want GET, HEAD", got)
+	}
+}
+
+func TestRequestStartedAccessLogRequiresDebugLevel(t *testing.T) {
 	log := logging.New("info", true)
+	handler := requestMiddleware(log, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/node/emby/System/Ping", nil))
+	entries := log.Entries(10)
+	if len(entries) != 1 || entries[0].Scope != "access" || !strings.Contains(entries[0].Line, "event=requestFinished") {
+		t.Fatalf("info-level access entries = %+v, want only requestFinished", entries)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Line, "requestStarted") {
+			t.Fatalf("info level recorded requestStarted noise: %q", entry.Line)
+		}
+	}
+}
+
+func TestHealthzProbeIsSuppressedFromAccessLog(t *testing.T) {
+	log := logging.New("info", true)
+	handler := requestMiddleware(log, nil, healthzHandler(config.Config{AdminToken: "a-valid-admin-token"}))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "ok\n" {
+		t.Fatalf("healthz = %d %q", rec.Code, rec.Body.String())
+	}
+	if entries := log.Entries(10); len(entries) != 0 {
+		t.Fatalf("health probe produced access log entries: %+v", entries)
+	}
+}
+
+func TestFaviconAccessLogIsDebugOnly(t *testing.T) {
+	for _, level := range []string{"info", "debug"} {
+		t.Run(level, func(t *testing.T) {
+			log := logging.New(level, true)
+			mux := http.NewServeMux()
+			registerRoutes(mux, healthzHandler(config.Config{AdminToken: "a-valid-admin-token"}), http.NotFoundHandler(), http.NotFoundHandler())
+			handler := requestMiddleware(log, nil, mux)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/favicon.ico", nil))
+			if rec.Code != http.StatusNoContent {
+				t.Fatalf("favicon status = %d, want 204", rec.Code)
+			}
+			entries := log.Entries(10)
+			if level == "info" {
+				if len(entries) != 0 {
+					t.Fatalf("favicon produced info-level access entries: %+v", entries)
+				}
+				return
+			}
+			foundFinished := false
+			for _, entry := range entries {
+				if entry.Scope == "access" && entry.Level == "debug" && strings.Contains(entry.Line, "event=requestFinished") {
+					foundFinished = true
+				}
+			}
+			if !foundFinished {
+				t.Fatalf("debug level did not record favicon requestFinished: %+v", entries)
+			}
+		})
+	}
+}
+
+func TestRequestMiddlewareUsesQuerylessRequestURI(t *testing.T) {
+	log := logging.New("debug", true)
 	historyPath := filepath.Join(t.TempDir(), "console-logs.jsonl")
 	if err := log.EnableHistory(historyPath, logging.DefaultHistoryEntriesFile, 1); err != nil {
 		t.Fatalf("EnableHistory() error = %v", err)
@@ -283,7 +392,7 @@ func TestRequestMiddlewareUsesQuerylessRequestURI(t *testing.T) {
 }
 
 func TestProxyRequestLogsClientUpstreamAndFinishLifecycle(t *testing.T) {
-	log := logging.New("info", true)
+	log := logging.New("debug", true)
 	ctx := context.Background()
 	store, err := storage.New(filepath.Join(t.TempDir(), "proxy.db"))
 	if err != nil {
@@ -331,5 +440,60 @@ func TestProxyRequestLogsClientUpstreamAndFinishLifecycle(t *testing.T) {
 		if strings.Contains(entries[i].Line, "raw-secret") || strings.Contains(entries[i].Line, "token") {
 			t.Fatalf("entry %d leaked sensitive data: %q", i, entries[i].Line)
 		}
+	}
+}
+
+func TestRequestFinishedLineContainsPlaybackNetworkAndCopyDiagnostics(t *testing.T) {
+	log := logging.New("info", true)
+	ctx := context.Background()
+	store, err := storage.New(filepath.Join(t.TempDir(), "proxy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	payload := strings.Repeat("a", 1<<20)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Range", "bytes 0-1048575/1048576")
+		w.Header().Set("Content-Length", "1048576")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte(payload))
+	}))
+	defer upstream.Close()
+	if err := store.SaveNode(ctx, "admin", storage.Node{Name: "node", Secret: "secret", Target: upstream.URL}); err != nil {
+		t.Fatal(err)
+	}
+	proxyHandler := proxy.New(config.Config{CWD: t.TempDir()}, store, nil, log)
+	handler := requestMiddleware(log, store, proxyHandler)
+	req := httptest.NewRequest(http.MethodGet, "/node/secret/emby/videos/1/original.mkv", nil)
+	req.Header.Set("Range", "bytes=0-")
+	req.Header.Set("User-Agent", "PlaybackDiag/1.0")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusPartialContent || rec.Body.Len() != len(payload) {
+		t.Fatalf("response = %d len=%d", rec.Code, rec.Body.Len())
+	}
+	var line string
+	for _, entry := range log.Entries(20) {
+		if entry.Scope == "access" && strings.Contains(entry.Line, "event=requestFinished") {
+			line = entry.Line
+		}
+	}
+	if line == "" {
+		t.Fatalf("requestFinished line missing: %+v", log.Entries(20))
+	}
+	for _, want := range []string{
+		"requestKind=stream", "clientUA=PlaybackDiag/1.0",
+		"upstreamAttempts=1", "connReused=false", "upstreamProto=HTTP/1.1",
+		"upstreamTTFBMs=", "copyMs=", "throughputBps=",
+		"upstreamReadBytes=1048576", "downstreamWriteBytes=1048576",
+		"streamCopyMode=", "responseReadyMs=", "bodyMs=",
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("requestFinished line missing %q:\n%s", want, line)
+		}
+	}
+	if strings.Contains(line, "api_key=") || strings.Contains(line, "token=") {
+		t.Fatalf("requestFinished leaked credentials: %s", line)
 	}
 }

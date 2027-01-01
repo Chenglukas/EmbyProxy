@@ -41,6 +41,16 @@ type Handler struct {
 	imageLimiter              *imageRequestLimiter
 	imageCacheMu              sync.Mutex
 	imageCache                *imageDiskCache
+	imagePrefetchSem          chan struct{}
+	imageWidth                imageWidthTracker
+	streamProbes              *streamProbeCache
+	progressAsyncSem          chan struct{}
+	progressAsyncWG           sync.WaitGroup
+	progressQueueMu           sync.Mutex
+	progressQueues            map[string]*progressSession
+	retryWarmWG               sync.WaitGroup
+	swr                       *apiSWRCache
+	swrRefreshWG              sync.WaitGroup
 	hotCache                  *hotCache
 	activeMu                  sync.Mutex
 	activeTarget              map[string]string
@@ -54,6 +64,10 @@ type Handler struct {
 	rawLinkKeyMu              sync.Mutex
 	rawLinkKey                []byte
 	targetAttemptTimeout      time.Duration
+	lifecycleMu               sync.Mutex
+	lifecycleCtx              context.Context
+	lifecycleCancel           context.CancelFunc
+	prefetchWG                sync.WaitGroup
 }
 
 const (
@@ -218,6 +232,7 @@ func New(cfg config.Config, store *storage.Store, ids *identity.Manager, log *lo
 	// that the next image/API request reuses, and collapses three idle pools
 	// into one on small boxes.
 	standardTransport := newProxyTransport(false)
+	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
 	return &Handler{
 		cfg:                       cfg,
 		store:                     store,
@@ -228,6 +243,11 @@ func New(cfg config.Config, store *storage.Store, ids *identity.Manager, log *lo
 		playbackDedup:             newTTLMap(),
 		imageLimiter:              imageLimiter,
 		imageCache:                newImageCacheFromSystemConfig(cfg, defaults),
+		imagePrefetchSem:          make(chan struct{}, imagePrefetchConcurrency),
+		streamProbes:              newStreamProbeCache(),
+		progressAsyncSem:          make(chan struct{}, progressAsyncConcurrency),
+		progressQueues:            map[string]*progressSession{},
+		swr:                       newAPISWRCacheFromEnv(),
 		hotCache:                  newHotCache(),
 		activeTarget:              map[string]string{},
 		noRedirectClient:          newProxyHTTPClientWithTransport(false, standardTransport),
@@ -238,7 +258,24 @@ func New(cfg config.Config, store *storage.Store, ids *identity.Manager, log *lo
 		imageFollowClient:         newProxyHTTPClientWithTransport(true, standardTransport),
 		rawDirectClient:           newRawHTTPClient(),
 		rawLinkKey:                newRawLinkKey(cfg.AdminToken),
+		lifecycleCtx:              lifecycleCtx,
+		lifecycleCancel:           lifecycleCancel,
 	}
+}
+
+// Shutdown cancels background poster prefetches and waits for them to exit.
+// Call after the HTTP server has stopped accepting requests.
+func (h *Handler) Shutdown() {
+	if h == nil {
+		return
+	}
+	h.lifecycleMu.Lock()
+	cancel := h.lifecycleCancel
+	h.lifecycleMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	h.prefetchWG.Wait()
 }
 
 func newProxyHTTPClient(follow bool) *http.Client {
@@ -483,7 +520,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Invalid query encoding", http.StatusBadRequest)
 			return
 		}
-		h.log.Error("proxy", "request failed", map[string]any{"event": "requestFailed", "node": parsed.Name, "error": err.Error()})
+		failFields := map[string]any{
+			"event": "requestFailed", "id": requestID(r, h.log), "node": parsed.Name,
+			"method": r.Method, "error": err.Error(),
+		}
+		if uri, ok := requestlog.RequestURI(ctx); ok {
+			failFields["uri"] = uri
+		}
+		h.log.Error("proxy", "request failed", withAccessLogFields(ctx, failFields))
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		return
 	}
@@ -500,7 +544,11 @@ func (h *Handler) CleanupTTLMaps() {
 	}
 	if h.store != nil {
 		h.store.CleanupNodeCache()
-		_ = h.store.PrunePlayBuckets(context.Background(), 3)
+		reportDays := 1
+		if tgCfg, err := h.store.GetTGConfig(context.Background()); err == nil {
+			reportDays = tgCfg.ReportDaysOrDefault()
+		}
+		_ = h.store.PrunePlayBuckets(context.Background(), storage.PlayBucketKeepDays(reportDays))
 		_ = h.store.PrunePlaybackStates(context.Background(), 24*time.Hour)
 	}
 }
@@ -539,6 +587,7 @@ func (h *Handler) parseRequest(r *http.Request) (parsedRoute, int, string) {
 }
 
 func (h *Handler) handleNode(ctx context.Context, r *http.Request, node storage.Node, parsed parsedRoute, body []byte, env config.ProxyEnv) (*http.Response, error) {
+	ctx = withUpstreamTrace(ctx)
 	targets := storage.SplitTargets(node.Target)
 	requestID := requestID(r, h.log)
 	nodeName := parsed.Name
@@ -563,9 +612,7 @@ func (h *Handler) handleNode(ctx context.Context, r *http.Request, node storage.
 		nodeTry := node
 		nodeTry.Target = target
 		capture.ClearErrorMeta(r)
-		res, err := h.runTargetAttempt(ctx, func(attemptCtx context.Context) (*http.Response, error) {
-			return h.handleOneTarget(attemptCtx, r, nodeTry, parsed, body, env)
-		})
+		res, err := h.runTargetWithRetry(ctx, r, nodeTry, parsed, body, env)
 		if err != nil {
 			if errors.Is(err, identity.ErrInvalidQueryEncoding) {
 				h.closeBody(lastRes)
@@ -612,9 +659,7 @@ func (h *Handler) handleNode(ctx context.Context, r *http.Request, node storage.
 			nodeTry := node
 			nodeTry.Target = target
 			capture.ClearErrorMeta(r)
-			res, err := h.runTargetAttempt(ctx, func(attemptCtx context.Context) (*http.Response, error) {
-				return h.handleOneTarget(attemptCtx, r, nodeTry, parsed, body, env)
-			})
+			res, err := h.runTargetWithRetry(ctx, r, nodeTry, parsed, body, env)
 			if err != nil {
 				if errors.Is(err, identity.ErrInvalidQueryEncoding) {
 					h.closeBody(lastRes)
@@ -719,6 +764,21 @@ func (h *Handler) runTargetAttempt(ctx context.Context, fetch func(context.Conte
 	return res, nil
 }
 
+func setRequestClientLogFields(ctx context.Context, r *http.Request) {
+	if ctx == nil || r == nil {
+		return
+	}
+	if ua := strings.TrimSpace(r.Header.Get("User-Agent")); ua != "" {
+		SetAccessLogField(ctx, "clientUA", ua)
+	}
+	if client := strings.TrimSpace(r.Header.Get("X-Emby-Client")); client != "" {
+		SetAccessLogField(ctx, "clientName", client)
+	}
+	if version := strings.TrimSpace(r.Header.Get("X-Emby-Client-Version")); version != "" {
+		SetAccessLogField(ctx, "clientVersion", version)
+	}
+}
+
 func (h *Handler) handleOneTarget(ctx context.Context, r *http.Request, node storage.Node, parsed parsedRoute, body []byte, env config.ProxyEnv) (response *http.Response, err error) {
 	base, err := url.Parse(node.Target)
 	if err != nil {
@@ -752,6 +812,8 @@ func (h *Handler) handleOneTarget(ctx context.Context, r *http.Request, node sto
 	}
 	if forwardPath == directPlayLinkPath || strings.HasPrefix(forwardPath, directPlayLinkPath+"/") {
 		token := strings.TrimPrefix(forwardPath, directPlayLinkPath+"/")
+		SetAccessLogField(ctx, "requestKind", "direct-play-link")
+		setRequestClientLogFields(ctx, r)
 		return h.handleDirectPlaySignedLink(ctx, r, node, parsed, token, env, reqOrigin)
 	}
 	// Clients that resolve server-relative paths against an Emby base URL that
@@ -799,6 +861,8 @@ func (h *Handler) handleOneTarget(ctx context.Context, r *http.Request, node sto
 		}
 		rawRequest := requestWithoutRawLinkSignature(r)
 		capture.SetMeta(r, map[string]any{"mode": "direct", "node": parsed.Name, "secret": node.Secret, "stage": "raw-direct", "targetUrl": u.String()})
+		SetAccessLogField(ctx, "requestKind", "raw-direct")
+		setRequestClientLogFields(ctx, r)
 		out, err := h.handleRawDirect(ctx, rawRequest, raw, env, node, body, rawLinkTrusted)
 		if err == nil && out != nil && rawLinkTrusted && (cloudLink || isDirectStreamingMedia(r, u, out.Header, out.StatusCode)) {
 			h.registerPlayback(r, storage.PlaybackInput{
@@ -811,6 +875,8 @@ func (h *Handler) handleOneTarget(ctx context.Context, r *http.Request, node sto
 	}
 	targetURL := resolveTargetURL(base, forwardPath, r.URL.RawQuery)
 	if h.isSTRM(targetURL.Path) && !strmStreamPathRE.MatchString(targetURL.Path) {
+		SetAccessLogField(ctx, "requestKind", "strm")
+		setRequestClientLogFields(ctx, r)
 		return h.handleSTRM(ctx, r, node, parsed, targetURL, body, env)
 	}
 	p := strings.ToLower(targetURL.Path)
@@ -821,6 +887,29 @@ func (h *Handler) handleOneTarget(ctx context.Context, r *http.Request, node sto
 	isImageAPI := isImagePath(targetURL.Path)
 	isAdditionalPartsAPI := isAdditionalPartsPath(targetURL.Path)
 	shouldProxyMedia := isPlaybackAPI || isImageAPI || isAdditionalPartsAPI
+	requestKind := "api"
+	switch {
+	case isImageAPI:
+		requestKind = "image"
+	case isSessionsPlayingProgressPath(targetURL.Path):
+		requestKind = "progress"
+	case isSessionsPlayingLifecyclePath(targetURL.Path):
+		requestKind = "playback-lifecycle"
+	case isPlaybackStreamRequest(r, targetURL):
+		requestKind = "stream"
+	case isAdditionalPartsAPI:
+		requestKind = "additionalparts"
+	case isPlaybackAPI:
+		requestKind = "playback-api"
+	case isStreaming:
+		requestKind = "streaming"
+	case isStatic:
+		requestKind = "static"
+	}
+	SetAccessLogField(ctx, "requestKind", requestKind)
+	if isStreaming || isPlaybackAPI || isImageAPI {
+		setRequestClientLogFields(ctx, r)
+	}
 	if node.Impersonate && snap.SourceDeviceID != "" && !isStatic && !isImageAPI && !isPublicSystemInfoPath(parsed.Path) {
 		// Learn only explicit identities from successful node requests. Raw
 		// and STRM routes have already returned above; inferred stream IDs
@@ -883,17 +972,38 @@ func (h *Handler) handleOneTarget(ctx context.Context, r *http.Request, node sto
 	}
 	capture.SetMeta(r, map[string]any{"mode": "proxy", "node": parsed.Name, "secret": node.Secret, "stage": "proxy-prepared", "targetUrl": targetURL.String(), "outboundHeaders": headers})
 	capture.SetMeta(r, map[string]any{"mode": "proxy", "node": parsed.Name, "secret": node.Secret, "stage": "general-proxy", "targetUrl": targetURL.String(), "outboundHeaders": headers})
+	if h.swr != nil && h.swr.eligible(r, targetURL.Path) {
+		return h.serveGeneralSWR(ctx, r, node, parsed, targetURL, base, headers, env, reqOrigin)
+	}
 	res, err := h.doFetch(ctx, h.noRedirectClient, targetURL, r.Method, headers, body)
 	if err != nil {
 		return nil, err
 	}
 	// A 403 is returned as-is; retries are left to the client.
-	return h.finishGeneralResponse(ctx, r, res, node, parsed, targetURL, base, headers, env, reqOrigin, isStatic, isImageAPI, isStreaming)
+	out, err := h.finishGeneralResponse(ctx, r, res, node, parsed, targetURL, base, headers, env, reqOrigin, isStatic, isImageAPI, isStreaming)
+	if err != nil {
+		return nil, err
+	}
+	if h.swr != nil && r.Method != http.MethodGet && r.Method != http.MethodHead && out.StatusCode >= 200 && out.StatusCode < 300 {
+		// Invalidate only after the upstream confirmed the mutation. Invalidating
+		// before the write commits lets a concurrent GET cache pre-mutation data
+		// under the new epoch, which would then survive for the full TTL.
+		h.maybeInvalidateSWRForMutation(r, parsed.Name, targetURL.Path)
+	}
+	return h.maybePrefetchImages(ctx, r, node, parsed, targetURL, headers, out)
 }
 
 func (h *Handler) requestBodyForReplay(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Body == nil {
 		return nil, nil
+	}
+	if w != nil {
+		// ReadHeaderTimeout only bounds the headers. Without a deadline on the
+		// body, a client can send headers within 20s and then trickle the body
+		// forever, pinning a handler goroutine and up to MaxRetryBodyBytes.
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(30 * time.Second))
+		defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 	}
 	return capture.DrainAndRemember(r, h.cfg.Defaults.MaxRetryBodyBytes)
 }
@@ -1051,6 +1161,8 @@ func (h *Handler) copyResponseBody(w http.ResponseWriter, r *http.Request, res *
 		err = readErr
 	}
 	stats := bodyCopyStats{readBytes: reader.bytes, writeBytes: writer.bytes}
+	SetAccessLogField(requestContext(r), "streamCopyMode", "copy")
+	setBodyCopySummaryFields(r, reader, writer, started, copied)
 	if debugCopyProfile {
 		h.log.Info("copy", "copy profile", map[string]any{
 			"event":   "copyProfile",
@@ -1090,6 +1202,56 @@ func setPlaybackWaitFields(r *http.Request, res *http.Response, reader *bodyCopy
 	}
 }
 
+// setBodyCopySummaryFields makes transfer speed diagnosable from the access
+// log even on a successful stream: total copy time and throughput, plus how
+// much of the time was spent waiting for upstream bytes versus waiting for the
+// downstream socket to accept writes. Max/slow-call counters separate a single
+// long stall from continuous slowness.
+func setBodyCopySummaryFields(r *http.Request, reader *bodyCopyReader, writer *bodyCopyWriter, started time.Time, copied int64) {
+	if r == nil {
+		return
+	}
+	ctx := r.Context()
+	elapsed := time.Since(started)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	SetAccessLogField(ctx, "copyMs", elapsed.Milliseconds())
+	if elapsed > 0 && copied > 0 {
+		SetAccessLogField(ctx, "throughputBps", copied*int64(time.Second)/int64(elapsed))
+	}
+	if reader != nil {
+		if reader.bytes > 0 {
+			SetAccessLogField(ctx, "upstreamReadBytes", reader.bytes)
+		}
+		if reader.calls > 0 {
+			SetAccessLogField(ctx, "copyReadCalls", reader.calls)
+		}
+		if reader.blocked > 0 {
+			SetAccessLogField(ctx, "upstreamReadWaitMs", reader.blocked.Milliseconds())
+			SetAccessLogField(ctx, "upstreamReadMaxMs", reader.maxDuration.Milliseconds())
+		}
+		if reader.slowCalls > 0 {
+			SetAccessLogField(ctx, "upstreamReadSlowCalls", reader.slowCalls)
+		}
+	}
+	if writer != nil {
+		if writer.bytes > 0 {
+			SetAccessLogField(ctx, "downstreamWriteBytes", writer.bytes)
+		}
+		if writer.calls > 0 {
+			SetAccessLogField(ctx, "copyWriteCalls", writer.calls)
+		}
+		if writer.blocked > 0 {
+			SetAccessLogField(ctx, "downstreamWriteWaitMs", writer.blocked.Milliseconds())
+			SetAccessLogField(ctx, "downstreamWriteMaxMs", writer.maxDuration.Milliseconds())
+		}
+		if writer.slowCalls > 0 {
+			SetAccessLogField(ctx, "downstreamWriteSlowCalls", writer.slowCalls)
+		}
+	}
+}
+
 type bodyCopyReader struct {
 	startupWait   time.Duration
 	startupOffset int64
@@ -1099,6 +1261,8 @@ type bodyCopyReader struct {
 	calls         int64
 	blocked       time.Duration
 	lastDuration  time.Duration
+	maxDuration   time.Duration
+	slowCalls     int64
 	lastErr       error
 	lastAt        time.Time
 	firstReadAt   time.Time
@@ -1125,6 +1289,12 @@ func (r *bodyCopyReader) Read(p []byte) (int, error) {
 	r.blocked += finished.Sub(started)
 	r.calls++
 	r.lastDuration = finished.Sub(started)
+	if r.lastDuration > r.maxDuration {
+		r.maxDuration = r.lastDuration
+	}
+	if r.lastDuration >= 250*time.Millisecond {
+		r.slowCalls++
+	}
 	r.lastAt = finished
 	if r.bytes < playbackStartupWindow && r.lastDuration > r.startupWait && (n > 0 || errors.Is(err, os.ErrDeadlineExceeded)) {
 		r.startupWait, r.startupOffset = r.lastDuration, r.bytes
@@ -1155,6 +1325,8 @@ type bodyCopyWriter struct {
 	calls        int64
 	blocked      time.Duration
 	lastDuration time.Duration
+	maxDuration  time.Duration
+	slowCalls    int64
 	lastErr      error
 	lastAt       time.Time
 	shortWrite   bool
@@ -1179,6 +1351,12 @@ func (w *bodyCopyWriter) Write(p []byte) (int, error) {
 	w.calls++
 	w.blocked += finished.Sub(started)
 	w.lastDuration = finished.Sub(started)
+	if w.lastDuration > w.maxDuration {
+		w.maxDuration = w.lastDuration
+	}
+	if w.lastDuration >= 250*time.Millisecond {
+		w.slowCalls++
+	}
 	w.lastAt = finished
 	if n > 0 {
 		if w.bytes < playbackStartupWindow && w.lastDuration > w.startupWait {
@@ -1261,6 +1439,9 @@ func (h *Handler) logBodyCopyIssue(r *http.Request, res *http.Response, copied i
 	addStreamResumeLogFields(reqCtx, meta)
 	setBodyCopyFirstReadAccessLogFields(reqCtx, reader, true)
 	setBodyCopyAccessLogField(reqCtx, "bodyCopySide", side)
+	if reqCtx != nil {
+		meta = withAccessLogFields(reqCtx, meta)
+	}
 	h.log.Warn("proxy", "response body copy interrupted", meta)
 }
 
@@ -1332,6 +1513,10 @@ func (h *Handler) doFetch(ctx context.Context, client *http.Client, target *url.
 	// plumbing is needed downstream.
 	ctx, cancel := context.WithCancel(ctx)
 	ctx = context.WithValue(ctx, streamAbortContextKey{}, cancel)
+	attemptStart := time.Now()
+	ctx, upstreamTrace := ensureUpstreamTrace(ctx)
+	upstreamTrace.beginAttempt(ctx)
+	ctx = withUpstreamAttemptTrace(ctx, upstreamTrace, attemptStart)
 	var reader io.Reader
 	if method != http.MethodGet && method != http.MethodHead && body != nil {
 		reader = bytes.NewReader(body)
@@ -1361,6 +1546,7 @@ func (h *Handler) doFetch(ctx context.Context, client *http.Client, target *url.
 		cancel()
 		return res, err
 	}
+	upstreamTrace.recordResponse(ctx, res)
 	attachUpstreamClient(res, client)
 	return res, nil
 }

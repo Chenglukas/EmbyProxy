@@ -125,7 +125,7 @@ func TestSyncImportBatchesLimits(t *testing.T) {
 	// The encoded ampersands alone nearly fill half a request per node.
 	escaped := strings.Repeat("&", syncMaxRequestBytes/12) + "\n中文<>"
 	exact := map[string]any{"name": "exact", "note": ""}
-	empty, err := json.Marshal(map[string]any{"action": "import", "nodes": []map[string]any{exact}})
+	empty, err := json.Marshal(map[string]any{"action": "import", "nodes": []map[string]any{exact}, "preserveLocal": true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,7 @@ func TestSyncImportBatchesLimits(t *testing.T) {
 			}
 			seen := 0
 			for _, batch := range batches {
-				raw, err := json.Marshal(map[string]any{"action": "import", "nodes": batch})
+				raw, err := json.Marshal(map[string]any{"action": "import", "nodes": batch, "preserveLocal": true})
 				if err != nil {
 					t.Fatal(err)
 				}

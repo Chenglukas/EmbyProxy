@@ -126,11 +126,13 @@ Emby 反向代理：一个二进制把多个 Emby 节点藏到随机路径后面
 
 ```bash
 # 三个方式共用的自检命令
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8787/admin   # 期望 200
+curl -s -w ' %{http_code}\n' http://127.0.0.1:8787/healthz   # 期望 ok 200
 ```
 
-`/admin` 免鉴权返回登录页；`ADMIN_TOKEN` 没配置或还是默认值时它返回 **500**，
-这是刻意的——进程活着但配置是坏的，Docker 的 healthcheck 会因此判 unhealthy。
+`/healthz` 是给健康检查用的轻量端点：不读数据库、不访问上游，健康时返回 200 和 3 字节 `ok`；
+`ADMIN_TOKEN` 没配置或还是默认值时返回 **500**，这是刻意的——进程活着但配置是坏的，
+Docker 的 healthcheck 会因此判 unhealthy。`/admin` 仍然免鉴权返回登录页（token 非法时同样 500），
+但每 30 秒一次的健康检查已经不再下载 286KB 的管理页。
 
 ## 部署方式一：Docker Compose（推荐）
 
@@ -404,8 +406,46 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 | `PROXY_HOT_CACHE_MB` | 自动 | 播放热点数据容量（MiB）。自动取内存预算的 1/64，向下取整，最高 64；探测失败或不足 1 MiB 时关闭。手动设 `0` 关闭，`1` 至 `256` 指定容量 |
 | `PROXY_TTL_MAP_CAP` | 低档 20000 / 常规 100000 | TTL 缓存条目上限 |
 | `PROXY_UPSTREAM_IDLE_SEC` | `30` | 上游多少秒不吐字节就断开（夹在 5..600）。跳片后靠它回收连接 |
+| `PROXY_UPSTREAM_WARM_INTERVAL_SEC` | `30` | 上游连接预热探测间隔（秒）；`0` 关闭，小于 5 按 5 处理。每轮对每个节点当前生效的上游目标发一次 `GET /System/Ping`，覆盖 API/播放动作/播放流三套连接池，详见下文「连接预热」 |
+| `PROXY_API_SWR_FRESH_SEC` | `30` | `Latest/Resume/NextUp/Episodes/Seasons` 及 `Items` 列表 GET 的新鲜期（秒），夹在 5..3600；`0` 关闭 SWR。按认证请求头隔离用户，单条上限 2MiB、最多 256 条 / 32MiB |
+| `PROXY_API_SWR_STALE_SEC` | `300` | 超过新鲜期后仍先回旧数据的窗口（秒，最大 6 小时，小于新鲜期时自动对齐）；命中陈旧数据时后台单飞刷新，刷新失败继续回旧值 |
+| `PROXY_IMAGE_PREFETCH_WIDTH` | 自动 | 列表预取海报请求的 `maxWidth`（夹在 160..2160）。不设时按近期客户端 `Primary` 图片的请求宽度做 EWMA，自动选 320 / 480 / 720；冷启动默认 720 |
 | `PROXY_NO_IDLE_DEADLINE` | 空 | 设为任意非空值即关闭上游空闲断开，**仅排障用** |
 | `PROXY_SPLICE` | `off` | Linux 零拷贝内核泵。要开先在目标内核上跑 `PROXY_SPLICE=on go test ./internal/proxy -run Splice -v` |
+
+### 连接预热
+
+远程上游的连接池冷时，起播要先付一次完整的 TCP + TLS 握手（实测某上游约 290ms）。二创版内置了低频保活探测：
+
+- 启动后立即探一轮，之后每 `PROXY_UPSTREAM_WARM_INTERVAL_SEC` 秒（默认 30）一轮；
+- 每个已配置节点只探**当前生效的那条上游线路**，故障切换后自动改探新线路；
+- 每轮对 `http.Transport` 的三套池各发一次匿名 `GET /System/Ping`：`standard`（API/图片）、`playbackAction`（播放进度上报）、`playbackStream`（媒体流）。三个客户端共享各自池的同一 `Transport`，响应体读尽后关闭，连接回到空闲池，下一次真实请求直接复用已握手的连接；
+- 探测是尽力而为的旁路：不跟随重定向、不改健康/封禁状态、不影响路由；失败只记一条 `event=upstreamWarmFailed` 的 warn，下一轮再试。成功细节在 debug 日志的 `event=upstreamWarmed`；
+- 间隔必须小于传输层 `IdleConnTimeout`（90s）和上游自己的空闲超时，否则连接在两次探测之间仍会被关掉。设为 `0` 可完全关闭；
+- 代价是每个节点最多多出三条空闲连接（每个池一条），都是极小的 `Ping` 请求，不会走账号鉴权，也不消耗播放流量。
+
+### 起播与列表延迟优化
+
+- **图片缓存**：缓存键剥掉认证/设备/会话/缓存破坏参数和可统一的分辨率参数（语义不明确的 `t/version/userId/client` 与 `blur` 不剥）；`Items` 列表 JSON 返回后后台预取前 16 张 `Primary` 海报（含 Series/Parent 回退，2 并发）；预取宽度按近期客户端 `Primary` 请求自适应 320/480/720，并记录 `VariantWidth` 以便大图升级；404 负缓存 2 分钟、5xx 负缓存 30 秒；并发同键请求通过已有 fill 合并。客户端中途取消的图片 GET 会脱离请求上下文重试一次并写完缓存，浏览器下次再要同一张直接命中。访问日志带 `imageCacheSource=prefetch|request`、`imageCacheNegativeHit`。
+- **0-0 探头本地合成**：真实 200/206 流响应会记下总长度、`Content-Type/ETag/Last-Modified` 与首字节（5 分钟）；之后同身份的精确 `Range: bytes=0-0` 直接本地回 `206`，不再等上游一轮。
+- **进度上报异步**：格式合法的 `POST /Sessions/Playing/Progress` 立即回 `204` 并打开节流窗口，真实转发在后台按播放会话串行执行，超时 20 秒、并发预算 32；同一会话积压时只保留最新一条待发进度，中间位置合并丢弃（`progressAsyncCoalesced`）。上游失败只记日志，不影响播放器。畸形 JSON 仍同步交给上游校验。
+- **stream 读预取**：`hotCache` 不再因上游 `Cache-Control: private, no-store` 直接 bypass；验证器优先强 ETag，其次 `Last-Modified`，都没有时用文件总长度做短 TTL 版本。上游仍带 `If-Range`/范围校验，播放器侧响应仍是 `no-store, no-transform`。
+- **幂等 GET 重试**：GET/HEAD 在拿到响应前失败（客户端仍在线）会原目标重试一次并换新请求/连接；客户端已取消时，图片、0-0 探头与 SWR 列表 GET 会后台重试并预热对应缓存。POST 不重试；已经开始的流仍走既有按已传字节的续传。
+- **API SWR**：列表 GET 首次回源并缓存；新鲜期内直接命中，陈旧期内立即回旧数据并后台刷新一次。`Cache-Control: no-cache/no-store`、带 `Range` 的请求不缓存。播放进度只失效该身份/用户的 `Resume/NextUp`；播放开始/停止、收藏、已看标记及用户条目变更失效对应用户的全部列表；节点 epoch 保证变更前已在途的刷新不会把旧数据写回。
+- **统计口径**：管理面板“真实命中率”按正向图片命中计算；`negativeHits` 单列负缓存命中，`prefetchStores/prefetchHits` 统计预取写入与命中，`hotCacheReason`/`hotCacheValidator` 记录 bypass 原因与验证器类型。
+- **日志降噪**：`requestStarted` 仅在 `debug` 日志级别产生；`/healthz` 探针完全不计入访问日志与历史环；`/favicon.ico` 的访问日志降为 debug（info 级别不记录）。
+
+### 播放排障日志
+
+每个请求结束都会有一条 `event=requestFinished` 访问日志，播放相关字段已足够直接从单行定位慢在哪一段：
+
+- **请求分类**：`requestKind=stream|playback-api|playback-lifecycle|progress|image|api|streaming|static`，播放/图片请求附带 `clientUA/clientName/clientVersion`。
+- **阶段耗时**：`responseReadyMs`（到上游响应头可用）、`firstReadMs`（到首字节）、`copyMs`（拷贝阶段）、`totalMs`（整请求）、`throughputBps`（拷贝吞吐）。
+- **上游网络**：`upstreamPool`、`upstreamAttempts`、`upstreamNewConns`、`connReused`、`connIdleMs`、`dnsMs`、`connectMs`、`tlsMs`、`reqWriteMs`、`upstreamTTFBMs`、`tlsVersion`、`tlsResumed`、`upstreamAddr`、`upstreamProto`、`target/nodeTarget`。复用热连接时 `connReused=true` 且 `dns/connect/tls` 通常为 0；冷连接/TLS 慢会直接体现在 `tlsMs`。
+- **拷贝瓶颈**：`streamCopyMode=copy|copy+resume|splice|splice+resume`、`upstreamReadBytes/downstreamWriteBytes`、`upstreamReadWaitMs`（等上游读取累计）、`downstreamWriteWaitMs`（等客户端写累计）、`upstreamReadMaxMs/downstreamWriteMaxMs`（单次最长阻塞）、`upstreamReadSlowCalls/downstreamWriteSlowCalls`（≥250ms 的慢调用次数）、`startupReadWaitMs/startupWriteWaitMs`（起播 4MiB 内等待）。上游抖动表现为 `upstreamReadWaitMs/maxMs` 高；客户端链路慢表现为 `downstreamWriteWaitMs` 高。
+- **流恢复与缓存**：`range/contentRange`、`hotCache=hit|miss|bypass|fallback|seek-pass` 及 `hotCacheValidator/hotCacheReason/hotCacheBytes`、`streamProbe=local`、`streamResumeAttempts/Failures/Bytes/From/Error`、`idempotentRetry=success|failed|warm-aborted`、`streamCopyMode`。
+- **进度异步**：`progressForward=async`；后台失败单独打 `event=progressAsyncFailed` / `progressAsyncUpstreamRejected`（含 `id/node/target/status/elapsed/error`），积压合并打 `event=progressAsyncCoalesced`。
+- **错误事件**：`event=requestFailed`（含 id/method/uri/error 与全部访问字段）、`event=targetFailed`（目标、耗时、错误）、`event=upstreamRetryableStatus`（状态与原因）、`event=bodyCopyInterrupted`（`side/reason/bodyCopyError/bodyCopyContextErr/firstReadMs/lastReadMs/lastWriteMs` + 续传与网络字段）。日志级别默认 `info`，`debug` 才额外打 `requestStarted`、`upstreamReady`、`upstreamWarmed` 等细节。
 
 ### 调试（正常部署别开）
 

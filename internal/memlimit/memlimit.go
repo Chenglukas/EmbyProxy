@@ -188,7 +188,7 @@ func detectAndTune() Budget {
 	b := newBudget(total, source)
 
 	if raw := strings.TrimSpace(os.Getenv("PROXY_GOGC")); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 1 && v <= 1000 {
 			b.GCPercent = v
 		}
 	}

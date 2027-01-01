@@ -77,3 +77,24 @@ func TestSessionPersistSkipsNilStore(t *testing.T) {
 	}
 	var _ *storage.Store = checker.store
 }
+
+func TestLogoutPersistFailureKeepsSessionActive(t *testing.T) {
+	store := newAuthTestStore(t)
+	checker := NewChecker(config.Config{AdminToken: "strong-admin-token"}, store)
+	session, _, login := checker.Login(newAuthRequest(http.MethodPost, "/admin/auth/login"), "strong-admin-token", "")
+	if !login.OK {
+		t.Fatalf("Login() = %+v", login)
+	}
+	req := requestWithSession(session)
+	// Make the durable write fail. Logout must report the error and must not
+	// publish an in-memory revocation that a restart would forget.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := checker.Logout(req); err == nil {
+		t.Fatal("Logout() succeeded while persistence was unavailable")
+	}
+	if got := checker.Check(req); !got.OK {
+		t.Fatalf("session disappeared from memory despite failed persistence: %+v", got)
+	}
+}

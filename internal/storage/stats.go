@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -231,11 +232,16 @@ func (s *Store) LogPlayback(ctx context.Context, in PlaybackInput) error {
 		return tx.Commit()
 	}
 
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO keepalive_state (node, anchor_ts, last_play_ts) VALUES (?, ?, ?)
-		ON CONFLICT(node) DO UPDATE SET last_play_ts = MAX(COALESCE(keepalive_state.last_play_ts, 0), excluded.last_play_ts)
-	`, uid+":"+nodeName, now, now); err != nil {
-		return err
+	// Only a successful playback/session event is evidence that the account
+	// actually played something. Failed requests (403/5xx) must not reset the
+	// renewal reminder clock.
+	if playbackStatusSuccessful(in.Status) && (countable || sessionEvent != "") {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO keepalive_state (node, anchor_ts, last_play_ts) VALUES (?, ?, ?)
+			ON CONFLICT(node) DO UPDATE SET last_play_ts = MAX(COALESCE(keepalive_state.last_play_ts, 0), excluded.last_play_ts)
+		`, uid+":"+nodeName, now, now); err != nil {
+			return err
+		}
 	}
 
 	// Redirects may be the only media event. Record the route independently
@@ -396,7 +402,12 @@ func (s *Store) LogPlaybackTraffic(ctx context.Context, in PlaybackInput) error 
 	if client == "" {
 		client = "Unknown"
 	}
-	_, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO play_stats (day, node, client, plays, bytes, inbound_bytes, outbound_bytes, sessions, errors, updated_at)
 		VALUES (?, ?, ?, 0, ?, ?, ?, 0, 0, ?)
 		ON CONFLICT(day, node, client) DO UPDATE SET
@@ -408,7 +419,10 @@ func (s *Store) LogPlaybackTraffic(ctx context.Context, in PlaybackInput) error 
 	if err != nil {
 		return err
 	}
-	return upsertPlayBucket(ctx, s.db, now, nodeName, client, "proxy", 0, 0, totalBytes, inboundBytes, outboundBytes, 0, 0)
+	if err := upsertPlayBucket(ctx, tx, now, nodeName, client, "proxy", 0, 0, totalBytes, inboundBytes, outboundBytes, 0, 0); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func playbackOccurredAt(in PlaybackInput) int64 {
@@ -982,56 +996,220 @@ func cutString(value string, max int) string {
 	return value
 }
 
+const (
+	playBucketMinKeepDays = 35
+	playBucketMaxKeepDays = 400
+)
+
+// PlayBucketKeepDays derives minute-bucket retention from the configured
+// Telegram report window. Reports compare the current window with the previous
+// one of equal length, so a report of N days needs about 2N days of buckets.
+// A 35-day floor keeps the common 7/30-day previews exact, while very long
+// custom windows fall back to durable daily aggregates for the older part.
+func PlayBucketKeepDays(reportDays int) int {
+	keep := playBucketMinKeepDays
+	if reportDays > 0 {
+		if need := reportDays*2 + 2; need > keep {
+			keep = need
+		}
+	}
+	if keep > playBucketMaxKeepDays {
+		keep = playBucketMaxKeepDays
+	}
+	return keep
+}
+
+func localDayStartMillis(ts int64) int64 {
+	t := localtime.FromUnixMilli(ts)
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, localtime.Location()).UnixMilli()
+}
+
+func playBucketPruneCutoff(now time.Time, keepDays int) int64 {
+	if keepDays <= 0 {
+		keepDays = PlayBucketKeepDays(0)
+	}
+	loc := localtime.Location()
+	localNow := now.In(loc)
+	dayStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
+	return dayStart.AddDate(0, 0, -keepDays).UnixMilli()
+}
+
+// GetRangeStats aggregates the requested interval. Minute buckets are used for
+// the retained window (exact time boundaries, proxy/direct split); days older
+// than the earliest retained bucket fall back to the durable play_stats daily
+// aggregate plus the daily proxy/direct counters. Without that fallback a
+// 7/30-day report lost everything older than the bucket cleanup horizon.
 func (s *Store) GetRangeStats(ctx context.Context, startTime, endTime int64) ([]PlayStat, int64, int64, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT node, client, SUM(plays), SUM(playback_ms), SUM(bytes), SUM(inbound_bytes), SUM(outbound_bytes), SUM(sessions), SUM(errors)
-		FROM play_buckets
-		WHERE bucket_start >= ? AND bucket_start < ?
-		GROUP BY node, client
-	`, startTime, endTime)
-	if err != nil {
+	if startTime >= endTime {
+		return []PlayStat{}, 0, 0, nil
+	}
+	var minBucket sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT MIN(bucket_start) FROM play_buckets`).Scan(&minBucket); err != nil {
 		return nil, 0, 0, err
 	}
-	defer rows.Close()
+	// Buckets are pruned at local midnight, so the whole local day containing
+	// the earliest remaining bucket is still available.
+	coverageStart := endTime
+	if minBucket.Valid {
+		coverageStart = localDayStartMillis(minBucket.Int64)
+	}
 
-	out := []PlayStat{}
-	for rows.Next() {
-		var stat PlayStat
-		if err := rows.Scan(&stat.Node, &stat.Client, &stat.Plays, &stat.PlaybackMillis, &stat.Bytes, &stat.InboundBytes, &stat.OutboundBytes, &stat.Sessions, &stat.Errors); err != nil {
+	combined := map[string]*PlayStat{}
+	add := func(stat PlayStat) {
+		key := stat.Node + "\x00" + stat.Client
+		cur := combined[key]
+		if cur == nil {
+			stat.Bytes = stat.InboundBytes + stat.OutboundBytes
+			copy := stat
+			combined[key] = &copy
+			return
+		}
+		cur.Plays += stat.Plays
+		cur.PlaybackMillis += stat.PlaybackMillis
+		cur.InboundBytes += stat.InboundBytes
+		cur.OutboundBytes += stat.OutboundBytes
+		cur.Bytes = cur.InboundBytes + cur.OutboundBytes
+		cur.Sessions += stat.Sessions
+		cur.Errors += stat.Errors
+	}
+	var proxyPlays, directPlays int64
+
+	if coverageStart > startTime {
+		oldLimit := coverageStart
+		if endTime < oldLimit {
+			oldLimit = endTime
+		}
+		firstDayStart := localDayStartMillis(startTime)
+		if oldLimit > firstDayStart {
+			firstDate := localtime.Date(firstDayStart)
+			lastDate := localtime.Date(oldLimit - 1)
+			rows, err := s.db.QueryContext(ctx, `
+				SELECT node, client, COALESCE(SUM(plays), 0), COALESCE(SUM(playback_ms), 0),
+				       COALESCE(SUM(inbound_bytes), 0), COALESCE(SUM(outbound_bytes), 0),
+				       COALESCE(SUM(sessions), 0), COALESCE(SUM(errors), 0)
+				FROM play_stats
+				WHERE day >= ? AND day <= ?
+				GROUP BY node, client
+			`, firstDate, lastDate)
+			if err != nil {
+				return nil, 0, 0, err
+			}
+			for rows.Next() {
+				var stat PlayStat
+				if err := rows.Scan(&stat.Node, &stat.Client, &stat.Plays, &stat.PlaybackMillis, &stat.InboundBytes, &stat.OutboundBytes, &stat.Sessions, &stat.Errors); err != nil {
+					rows.Close()
+					return nil, 0, 0, err
+				}
+				add(stat)
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, 0, 0, err
+			}
+			rows.Close()
+			if err := s.dailyPlayModeCounts(ctx, firstDate, lastDate, &proxyPlays, &directPlays); err != nil {
+				return nil, 0, 0, err
+			}
+		}
+	}
+
+	bucketFrom := startTime
+	if coverageStart > bucketFrom {
+		bucketFrom = coverageStart
+	}
+	if bucketFrom < endTime {
+		rows, err := s.db.QueryContext(ctx, `
+			SELECT node, client, SUM(plays), SUM(playback_ms), SUM(bytes), SUM(inbound_bytes), SUM(outbound_bytes), SUM(sessions), SUM(errors)
+			FROM play_buckets
+			WHERE bucket_start >= ? AND bucket_start < ?
+			GROUP BY node, client
+		`, bucketFrom, endTime)
+		if err != nil {
 			return nil, 0, 0, err
 		}
-		stat.Bytes = stat.InboundBytes + stat.OutboundBytes
-		out = append(out, stat)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, 0, err
+		for rows.Next() {
+			var stat PlayStat
+			if err := rows.Scan(&stat.Node, &stat.Client, &stat.Plays, &stat.PlaybackMillis, &stat.Bytes, &stat.InboundBytes, &stat.OutboundBytes, &stat.Sessions, &stat.Errors); err != nil {
+				rows.Close()
+				return nil, 0, 0, err
+			}
+			add(stat)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, 0, 0, err
+		}
+		rows.Close()
+		var bucketProxy, bucketDirect int64
+		if err := s.db.QueryRowContext(ctx, `
+			SELECT COALESCE(SUM(plays), 0) FROM play_buckets
+			WHERE bucket_start >= ? AND bucket_start < ? AND mode = 'proxy' AND plays > 0
+		`, bucketFrom, endTime).Scan(&bucketProxy); err != nil {
+			return nil, 0, 0, err
+		}
+		if err := s.db.QueryRowContext(ctx, `
+			SELECT COALESCE(SUM(plays), 0) FROM play_buckets
+			WHERE bucket_start >= ? AND bucket_start < ? AND mode = 'direct' AND plays > 0
+		`, bucketFrom, endTime).Scan(&bucketDirect); err != nil {
+			return nil, 0, 0, err
+		}
+		proxyPlays += bucketProxy
+		directPlays += bucketDirect
 	}
 
-	var proxyPlays, directPlays int64
-	err = s.db.QueryRowContext(ctx, `
-		SELECT COALESCE(SUM(plays), 0) FROM play_buckets
-		WHERE bucket_start >= ? AND bucket_start < ? AND mode = 'proxy' AND plays > 0
-	`, startTime, endTime).Scan(&proxyPlays)
-	if err != nil {
-		return nil, 0, 0, err
+	out := make([]PlayStat, 0, len(combined))
+	for _, stat := range combined {
+		out = append(out, *stat)
 	}
-
-	err = s.db.QueryRowContext(ctx, `
-		SELECT COALESCE(SUM(plays), 0) FROM play_buckets
-		WHERE bucket_start >= ? AND bucket_start < ? AND mode = 'direct' AND plays > 0
-	`, startTime, endTime).Scan(&directPlays)
-	if err != nil {
-		return nil, 0, 0, err
-	}
-
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Node != out[j].Node {
+			return out[i].Node < out[j].Node
+		}
+		return out[i].Client < out[j].Client
+	})
 	return out, proxyPlays, directPlays, nil
 }
 
-func (s *Store) PrunePlayBuckets(ctx context.Context, keepDays int) error {
-	if keepDays <= 0 {
-		keepDays = 3
+func (s *Store) dailyPlayModeCounts(ctx context.Context, firstDate, lastDate string, proxyPlays, directPlays *int64) error {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT k, v FROM proxy_kv
+		WHERE k LIKE 'stats:proxyPlays:%' OR k LIKE 'stats:directPlays:%'
+	`)
+	if err != nil {
+		return err
 	}
-	cutoff := playbackBucketStart(time.Now().AddDate(0, 0, -keepDays).UnixMilli())
+	defer rows.Close()
+	for rows.Next() {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			return err
+		}
+		var day string
+		var target *int64
+		switch {
+		case strings.HasPrefix(key, "stats:proxyPlays:"):
+			day = strings.TrimPrefix(key, "stats:proxyPlays:")
+			target = proxyPlays
+		case strings.HasPrefix(key, "stats:directPlays:"):
+			day = strings.TrimPrefix(key, "stats:directPlays:")
+			target = directPlays
+		default:
+			continue
+		}
+		if day < firstDate || day > lastDate {
+			continue
+		}
+		n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+		if err != nil || n <= 0 {
+			continue
+		}
+		*target += n
+	}
+	return rows.Err()
+}
+
+func (s *Store) PrunePlayBuckets(ctx context.Context, keepDays int) error {
+	cutoff := playBucketPruneCutoff(time.Now(), keepDays)
 	_, err := s.db.ExecContext(ctx, `DELETE FROM play_buckets WHERE bucket_start < ?`, cutoff)
 	return err
 }

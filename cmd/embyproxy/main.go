@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -37,10 +38,16 @@ func main() {
 		fmt.Println(buildinfo.String())
 		return
 	}
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
 
+func run() error {
 	cfg, err := config.Load()
 	if err != nil {
-		panic(err)
+		return err
 	}
 	// Detect the memory envelope before anything allocates: socket buffers, the
 	// stream budget, the caches and the log ring all scale from it, and the Go
@@ -73,12 +80,12 @@ func main() {
 	}
 	if errText := auth.ValidateAdminToken(cfg.AdminToken); errText != "" {
 		log.Error("startup", "admin token config invalid", map[string]any{"event": "adminTokenConfigInvalid", "error": errText})
-		os.Exit(1)
+		return fmt.Errorf("admin token config invalid: %s", errText)
 	}
 	store, err := storage.New(cfg.DBPath)
 	if err != nil {
 		log.Error("startup", "database init failed", map[string]any{"event": "databaseInitFailed", "error": err.Error()})
-		os.Exit(1)
+		return fmt.Errorf("database init failed: %w", err)
 	}
 	defer store.Close()
 	applyRuntimeConfig(context.Background(), store, log)
@@ -89,7 +96,7 @@ func main() {
 	ids := identity.NewManager(store)
 	if err := ids.Init(ctx); err != nil {
 		log.Error("startup", "identity init failed", map[string]any{"event": "identityInitFailed", "error": err.Error()})
-		os.Exit(1)
+		return fmt.Errorf("identity init failed: %w", err)
 	}
 
 	tg := telegram.New(store, log)
@@ -105,9 +112,12 @@ func main() {
 	tg.SetSummaryProvider(keepaliveRunner)
 
 	scheduler.New(log, tg, proxyHandler.CleanupTTLMaps).Start(ctx)
+	// Keep each node's active upstream connection warm in every proxy pool so
+	// playback start does not pay a cold TCP + TLS handshake first.
+	proxyHandler.StartUpstreamConnectionWarmer(ctx)
 
 	mux := http.NewServeMux()
-	registerRoutes(mux, adminHandler, proxyHandler)
+	registerRoutes(mux, healthzHandler(cfg), adminHandler, proxyHandler)
 
 	var handler http.Handler = mux
 	handler = capture.New(cfg, store, log).Middleware(handler)
@@ -117,17 +127,22 @@ func main() {
 	// read side still needs bounds so a half-open client cannot pin a goroutine
 	// forever, and MaxHeaderBytes keeps an abusive header from allocating big.
 	server := &http.Server{
-		Addr:              cfg.Addr(),
-		Handler:           handler,
+		Addr:    cfg.Addr(),
+		Handler: handler,
+		// Tie every connection/request context to the application lifetime so
+		// long-lived handlers such as the admin SSE log stream are cancelled on
+		// SIGTERM and cannot stall graceful shutdown for ten seconds.
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 20 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    1 << 20,
 	}
+	serverErr := make(chan error, 1)
 	go func() {
 		listener, err := net.Listen("tcp", cfg.Addr())
 		if err != nil {
 			log.Error("startup", "server failed", map[string]any{"event": "serverFailed", "error": err.Error()})
-			stop()
+			serverErr <- fmt.Errorf("server listen failed: %w", err)
 			return
 		}
 		listener = nettune.TuneListener(listener)
@@ -136,23 +151,41 @@ func main() {
 		logIdentityProfiles(log, ids)
 		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("startup", "server failed", map[string]any{"event": "serverFailed", "error": err.Error()})
-			stop()
+			serverErr <- fmt.Errorf("server failed: %w", err)
 		}
 	}()
 
-	<-ctx.Done()
+	var fatalErr error
+	select {
+	case <-ctx.Done():
+	case fatalErr = <-serverErr:
+		// Serve/listen failed while the signal context is still alive: cancel
+		// background work and continue through the same graceful shutdown path.
+		stop()
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		log.Error("shutdown", "server shutdown failed", map[string]any{"event": "serverShutdownFailed", "error": err.Error()})
+		if fatalErr == nil {
+			fatalErr = err
+		}
 	}
+	keepaliveRunner.Wait()
+	proxyHandler.Shutdown()
+	if fatalErr != nil {
+		return fatalErr
+	}
+	return nil
 }
 
-func registerRoutes(mux *http.ServeMux, adminHandler http.Handler, proxyHandler http.Handler) {
+func registerRoutes(mux *http.ServeMux, healthz http.Handler, adminHandler http.Handler, proxyHandler http.Handler) {
+	mux.Handle("/healthz", healthz)
 	mux.Handle("/admin", adminHandler)
 	mux.Handle("/admin/", adminHandler)
 	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) {
 		capture.SetMeta(r, map[string]any{"mode": "admin", "stage": "favicon"})
+		requestlog.SetDebugFinished(r.Context())
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -163,6 +196,37 @@ func registerRoutes(mux *http.ServeMux, adminHandler http.Handler, proxyHandler 
 		}
 		proxyHandler.ServeHTTP(w, r)
 	})
+}
+
+// healthzHandler serves the container health probe: a 3-byte body and no
+// database or upstream access. It keeps the deployment check the old /admin
+// probe performed — a running process whose ADMIN_TOKEN is missing or still
+// the default must report unhealthy — without transferring the 286KB admin
+// page every 30 seconds.
+func healthzHandler(cfg config.Config) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		// Container probes run every 30s forever; keep them out of the access
+		// log/history instead of filling the console ring with ok 200 lines.
+		requestlog.SuppressAccessLog(r.Context())
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if errText := auth.ValidateAdminToken(cfg.AdminToken); errText != "" {
+			w.WriteHeader(http.StatusInternalServerError)
+			if r.Method != http.MethodHead {
+				_, _ = io.WriteString(w, "unhealthy\n")
+			}
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = io.WriteString(w, "ok\n")
+		}
+	}
 }
 
 func logBuildInfo(log *logging.Logger) {
@@ -269,6 +333,15 @@ func applyRuntimeConfig(ctx context.Context, store *storage.Store, log *logging.
 		return
 	}
 	log.Configure(systemCfg.LogLevel, systemCfg.LogAccess)
+	_, envBuffer := nettune.EnvOverrideKB()
+	if envBuffer {
+		// The operator explicitly set PROXY_SOCKET_BUFFER_KB; it has priority
+		// over the saved/default database value applied at startup.
+		log.Info("startup", "socket buffer configured from environment", map[string]any{
+			"event": "socketBufferFromEnv", "requested": nettune.RequestedSize(), "appliedKB": nettune.RequestedSize() >> 10,
+		})
+		return
+	}
 	nettune.SetBufferKB(systemCfg.SocketBufferKB)
 	// The saved value is usually written by an earlier install with different
 	// hardware, so a 32 MiB setting can outlive the box that could afford it.
@@ -361,7 +434,13 @@ func requestMiddleware(log *logging.Logger, store *storage.Store, next http.Hand
 			meta["event"] = "requestFinished"
 			meta["method"] = r.Method
 			meta["uri"] = requestURI
-			logRequestFinished(log, sw.status, meta)
+			if requestlog.DebugFinished(ctx) {
+				if log.Enabled("debug") {
+					log.Debug("access", "request finished", meta)
+				}
+			} else {
+				logRequestFinished(log, sw.status, meta)
+			}
 		}
 	})
 }

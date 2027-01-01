@@ -442,13 +442,13 @@ func (r *Recorder) appendHTTP(req *http.Request, cw *captureWriter, cfg storage.
 		InboundURL:      inboundURL(req, meta),
 		InboundHeaders:  inboundHeadersToMap(req),
 		InboundBody:     inboundBody,
-		TargetURL:       stringMeta(meta, "targetUrl", ""),
+		TargetURL:       redactURLString(stringMeta(meta, "targetUrl", "")),
 		OutboundHeaders: headersToMap(headerMeta(meta["outboundHeaders"])),
 		ResponseHeaders: headersToMap(responseHeaders),
 		ResponseBody:    summarizeResponseBuffer(st.ResponseBody.Bytes(), st.ResponseBytes, responseHeaders, st.Truncated || cw.status == http.StatusPartialContent || responseHeaders.Get("Content-Range") != "", cfg),
 		ResponseBytes:   st.ResponseBytes,
 		DurationMS:      float64(time.Since(st.StartedAt).Microseconds()) / 1000,
-		Meta:            meta["meta"],
+		Meta:            sanitizeCaptureValue(meta["meta"]),
 	}
 	r.appendRecord(record, cfg)
 }
@@ -553,6 +553,7 @@ func summarizeBuffer(buf []byte, bytesLen int64, contentType string, truncated b
 		return BodySummary{Kind: "binary", Bytes: bytesLen, SHA256: hex.EncodeToString(sha[:])}
 	}
 	text := string(buf)
+	text = redactCaptureText(text, contentType)
 	kind := "text"
 	if strings.Contains(base, "json") {
 		kind = "json"
@@ -661,7 +662,15 @@ func inferMode(req *http.Request, meta map[string]any) string {
 }
 
 func inboundURL(req *http.Request, meta map[string]any) string {
-	return req.URL.RequestURI()
+	raw := req.URL.RequestURI()
+	if secret := strings.TrimSpace(stringMeta(meta, "secret", "")); secret != "" {
+		for _, encoded := range []string{secret, url.PathEscape(secret), url.QueryEscape(secret)} {
+			if encoded != "" {
+				raw = strings.ReplaceAll(raw, encoded, "<redacted>")
+			}
+		}
+	}
+	return redactURLString(raw)
 }
 
 func requestID(req *http.Request, log *logging.Logger) string {
@@ -683,6 +692,13 @@ func headersToMap(headers http.Header) map[string]any {
 	for _, key := range keys {
 		lower := strings.ToLower(key)
 		value := strings.Join(headers.Values(key), ", ")
+		if isSensitiveCaptureKey(key) {
+			out[lower] = "[redacted]"
+			continue
+		}
+		if lower == "location" || lower == "referer" || lower == "origin" {
+			value = redactURLString(value)
+		}
 		out[lower] = value
 	}
 	return out

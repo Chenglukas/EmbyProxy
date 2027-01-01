@@ -20,6 +20,9 @@ type Result struct {
 }
 
 func NormalizeName(value any) string {
+	if value == nil {
+		return ""
+	}
 	return strings.ToLower(strings.TrimSpace(fmt.Sprint(value)))
 }
 
@@ -73,6 +76,10 @@ func ValidateNodeInput(input map[string]any) Result {
 	if errText != "" {
 		return Result{Error: errText}
 	}
+	keepaliveChangeOnly := true
+	if hasKey(input, "keepaliveChangeOnly") {
+		keepaliveChangeOnly = ToBool(input["keepaliveChangeOnly"])
+	}
 	directPlay, errText := validateDirectPlay(input["directPlay"])
 	if errText != "" {
 		return Result{Error: errText}
@@ -108,7 +115,7 @@ func ValidateNodeInput(input map[string]any) Result {
 		RemindBeforeDays:     remindBeforeDays,
 		KeepaliveAt:          keepaliveAt,
 		KeepaliveMaxPerDay:   keepaliveMaxPerDay,
-		KeepaliveChangeOnly:  input["keepaliveChangeOnly"] != false,
+		KeepaliveChangeOnly:  keepaliveChangeOnly,
 		Impersonate:          !hasImpersonate || ToBool(input["impersonate"]),
 		ImpersonateProfile:   profile,
 		SharedDeviceIdentity: ToBool(input["sharedDeviceIdentity"]),
@@ -314,8 +321,14 @@ func validateDirectPlay(value any) (string, string) {
 // generated when missing so the scheduler always has a stable key, and each rule
 // is checked against the fields its kind actually uses.
 func validateKeepaliveRules(value any) ([]storage.KeepaliveRule, string) {
+	if value == nil {
+		return nil, ""
+	}
 	items, ok := value.([]any)
-	if !ok || len(items) == 0 {
+	if !ok {
+		return nil, "keepaliveRules 必须是数组"
+	}
+	if len(items) == 0 {
 		return nil, ""
 	}
 	if len(items) > 20 {

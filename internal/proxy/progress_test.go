@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -157,48 +159,65 @@ func TestServeHTTPMalformedProgressBypassesThrottle(t *testing.T) {
 	}
 }
 
-func TestServeHTTPProgressThrottleRequiresUpstreamSuccess(t *testing.T) {
-	for _, body := range []string{`{"PlaySessionId":"play-1","PositionTicks":123}`, `{"PositionTicks":123}`} {
-		for _, status := range []int{http.StatusBadRequest, http.StatusInternalServerError, http.StatusBadGateway} {
-			t.Run(fmt.Sprintf("%s/status=%d", body, status), func(t *testing.T) {
-				h := newProxyTestHandler(t, storage.Node{})
-				h.cfg.Defaults.ProgressThrottleMS = 60_000
-				actionCalls := 0
-				h.playbackActionClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-					actionCalls++
-					if len(h.progressThrottle.m) != 0 {
-						t.Fatal("throttle window opened before upstream success")
-					}
-					if actionCalls <= 2 {
-						return textResponse(status, "upstream failure", nil), nil
-					}
-					return textResponse(http.StatusOK, "accepted", nil), nil
-				})}
-				for i, wantStatus := range []int{status, status, http.StatusOK, http.StatusNoContent} {
-					req := httptest.NewRequest(http.MethodPost, "https://proxy.example/node/secret/emby/Sessions/Playing/Progress", strings.NewReader(body))
-					req.Header.Set("Content-Type", "application/json")
-					req.Header.Set("X-Emby-Device-Id", "device-1")
-					rr := httptest.NewRecorder()
-					h.ServeHTTP(rr, req)
-					if rr.Code != wantStatus {
-						t.Fatalf("request %d status = %d, want %d", i, rr.Code, wantStatus)
-					}
-					if i < 2 && rr.Body.String() != "upstream failure" {
-						t.Fatalf("failure body = %q, want upstream failure", rr.Body.String())
-					}
-					if i == 2 && rr.Body.String() != "accepted" {
-						t.Fatalf("success body = %q, want accepted", rr.Body.String())
-					}
-				}
-				if actionCalls != 3 {
-					t.Fatalf("upstream calls = %d, want 3 with only the successful report throttled", actionCalls)
-				}
-			})
+func TestServeHTTPProgressIsAcceptedBeforeSlowUpstream(t *testing.T) {
+	const body = `{"PlaySessionId":"play-1","PositionTicks":123}`
+	h := newProxyTestHandler(t, storage.Node{})
+	h.cfg.Defaults.ProgressThrottleMS = 60_000
+	firstStarted := make(chan struct{})
+	release := make(chan struct{})
+	forwarded := make(chan string, 4)
+	actionCalls := 0
+	h.playbackActionClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		actionCalls++
+		raw, _ := io.ReadAll(req.Body)
+		forwarded <- string(raw)
+		if actionCalls == 1 {
+			close(firstStarted)
+			<-release
+			return textResponse(http.StatusInternalServerError, "upstream failure", nil), nil
 		}
+		return textResponse(http.StatusOK, "accepted", nil), nil
+	})}
+	send := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "https://proxy.example/node/secret/emby/Sessions/Playing/Progress", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Emby-Device-Id", "device-1")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr
+	}
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- send() }()
+	select {
+	case rr := <-done:
+		if rr.Code != http.StatusNoContent || rr.Body.Len() != 0 {
+			t.Fatalf("progress response = %d %q, want empty 204", rr.Code, rr.Body.String())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("progress response waited for the slow upstream")
+	}
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("async forward never reached upstream")
+	}
+
+	// A duplicate inside the window is accepted but not forwarded again.
+	if rr := send(); rr.Code != http.StatusNoContent {
+		t.Fatalf("throttled progress status = %d, want 204", rr.Code)
+	}
+	close(release)
+	h.progressAsyncWG.Wait()
+	if actionCalls != 1 {
+		t.Fatalf("upstream calls = %d, want 1", actionCalls)
+	}
+	if got := <-forwarded; got != body {
+		t.Fatalf("async body = %q, want %q", got, body)
 	}
 }
 
-func TestHandleMediaProxyProgressTransportErrorDoesNotThrottleRetry(t *testing.T) {
+func TestHandleMediaProxyProgressTransportErrorStillAcceptsAndThrottles(t *testing.T) {
 	store := newProxyTestStore(t)
 	h := New(config.Config{Defaults: config.Defaults{ProgressThrottleMS: 60_000}}, store, nil, logging.New("silent", false))
 	upstreamErr := errors.New("upstream unavailable")
@@ -216,24 +235,105 @@ func TestHandleMediaProxyProgressTransportErrorDoesNotThrottleRetry(t *testing.T
 		req := httptest.NewRequest(http.MethodPost, "https://proxy.example/node"+path, strings.NewReader(string(body)))
 		targetURL := &url.URL{Scheme: "https", Host: "upstream.example", Path: path}
 		res, err := h.handleMediaProxy(context.Background(), req, storage.Node{Name: "node", Target: "https://upstream.example"}, parsedRoute{Name: "node", Path: path}, targetURL, body, config.ProxyEnv{}, true, false, false, "", "127.0.0.1")
-		if i == 0 {
-			if !errors.Is(err, upstreamErr) || res != nil {
-				t.Fatalf("response = %v, error = %v; want original transport error", res, err)
-			}
-			if len(h.progressThrottle.m) != 0 {
-				t.Fatal("transport failure opened a throttle window")
-			}
-			continue
-		}
-		if err != nil {
-			t.Fatal(err)
+		if err != nil || res == nil {
+			t.Fatalf("request %d: response = %v, error = %v; want accepted 204", i, res, err)
 		}
 		_ = res.Body.Close()
 		if res.StatusCode != http.StatusNoContent {
-			t.Fatalf("status = %d, want 204", res.StatusCode)
+			t.Fatalf("request %d status = %d, want 204", i, res.StatusCode)
 		}
 	}
-	if actionCalls != 2 {
-		t.Fatalf("upstream calls = %d, want 2", actionCalls)
+	if _, ok := h.progressThrottle.Get("node|play|play-1"); !ok {
+		t.Fatal("progress acceptance did not open the throttle window")
+	}
+	h.progressAsyncWG.Wait()
+	if actionCalls != 1 {
+		t.Fatalf("upstream calls = %d, want 1 async attempt despite its transport error", actionCalls)
+	}
+}
+
+func TestProgressAsyncForwardingPreservesSessionOrder(t *testing.T) {
+	h := newProxyTestHandler(t, storage.Node{})
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	secondStarted := make(chan struct{})
+	var mu sync.Mutex
+	var order []string
+	h.playbackActionClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		raw, _ := io.ReadAll(req.Body)
+		if string(raw) == "first" {
+			close(firstStarted)
+			<-releaseFirst
+		}
+		if string(raw) == "second" {
+			close(secondStarted)
+		}
+		mu.Lock()
+		order = append(order, string(raw))
+		mu.Unlock()
+		return textResponse(http.StatusNoContent, "", nil), nil
+	})}
+	targetURL, _ := url.Parse("https://upstream.example/emby/Sessions/Playing/Progress")
+	h.forwardProgressAsync("same-session", "id-1", "node", targetURL, http.MethodPost, http.Header{}, []byte("first"))
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first report never reached upstream")
+	}
+	h.forwardProgressAsync("same-session", "id-2", "node", targetURL, http.MethodPost, http.Header{}, []byte("second"))
+	select {
+	case <-secondStarted:
+		t.Fatal("second report overtook the still-running first report")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(releaseFirst)
+	h.progressAsyncWG.Wait()
+	mu.Lock()
+	got := append([]string(nil), order...)
+	mu.Unlock()
+	if !reflect.DeepEqual(got, []string{"first", "second"}) {
+		t.Fatalf("forward order = %v, want [first second]", got)
+	}
+}
+
+func TestProgressAsyncCoalescesPendingReportsToLatest(t *testing.T) {
+	h := newProxyTestHandler(t, storage.Node{})
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var mu sync.Mutex
+	var order []string
+	h.playbackActionClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		raw, _ := io.ReadAll(req.Body)
+		if string(raw) == "first" {
+			close(firstStarted)
+			<-releaseFirst
+		}
+		mu.Lock()
+		order = append(order, string(raw))
+		mu.Unlock()
+		return textResponse(http.StatusNoContent, "", nil), nil
+	})}
+	targetURL, _ := url.Parse("https://upstream.example/emby/Sessions/Playing/Progress")
+	h.forwardProgressAsync("same-session", "id-1", "node", targetURL, http.MethodPost, http.Header{}, []byte("first"))
+	select {
+	case <-firstStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first report never reached upstream")
+	}
+	h.forwardProgressAsync("same-session", "id-2", "node", targetURL, http.MethodPost, http.Header{}, []byte("second"))
+	h.forwardProgressAsync("same-session", "id-3", "node", targetURL, http.MethodPost, http.Header{}, []byte("third"))
+	close(releaseFirst)
+	h.progressAsyncWG.Wait()
+	mu.Lock()
+	got := append([]string(nil), order...)
+	mu.Unlock()
+	if !reflect.DeepEqual(got, []string{"first", "third"}) {
+		t.Fatalf("forward order = %v, want [first third] with second coalesced away", got)
+	}
+	h.progressQueueMu.Lock()
+	remaining := len(h.progressQueues)
+	h.progressQueueMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("progress queues leaked: %d", remaining)
 	}
 }

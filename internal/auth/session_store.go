@@ -58,50 +58,47 @@ func (c *Checker) restoreSessions() {
 	}
 }
 
-// persistSessions writes the current table to the KV row. Callers pass the
-// snapshot taken while the session mutex was held so the sqlite write never
-// happens under that lock -- a slow disk must not stall authorization.
-func (c *Checker) sessionSnapshot() map[string]sessionRecord {
-	if c == nil {
-		return nil
+// cloneSessionsLocked copies the table so a mutation can be prepared and
+// persisted without holding c.mu across disk I/O.
+func cloneSessionsLocked(source map[string]sessionRecord) map[string]sessionRecord {
+	out := make(map[string]sessionRecord, len(source)+1)
+	for key, record := range source {
+		out[key] = record
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.sessions) == 0 {
-		return map[string]sessionRecord{}
-	}
-	snapshot := make(map[string]sessionRecord, len(c.sessions))
-	for key, record := range c.sessions {
-		snapshot[key] = record
-	}
-	return snapshot
+	return out
 }
 
-func (c *Checker) persistSessionSnapshot(snapshot map[string]sessionRecord) {
-	if c == nil || c.store == nil || snapshot == nil {
-		return
+// writePersistedSessions must be called with persistMu held. That lock orders
+// every snapshot-then-write pair: a slower login can never overwrite a newer
+// logout/2FA rotation with an older snapshot.
+func (c *Checker) writePersistedSessions(snapshot map[string]sessionRecord) error {
+	if c == nil || c.store == nil {
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), sessionStoreTimeout)
 	defer cancel()
-	_ = c.store.KV().Put(ctx, sessionStoreKey, persistedSessions{
+	return c.store.KV().Put(ctx, sessionStoreKey, persistedSessions{
 		Version:  1,
 		Sessions: snapshot,
 	})
 }
 
-// persistSessions is the convenience form used by the cold paths (login, logout,
-// session rotation): take the snapshot, then write it outside the mutex.
-func (c *Checker) persistSessions() {
-	c.persistSessionSnapshot(c.sessionSnapshot())
-}
-
 // ClearPersistedSessions drops the stored table, used when the admin password or
 // 2FA state changes and every existing session must die with it.
-func (c *Checker) ClearPersistedSessions() {
+func (c *Checker) ClearPersistedSessions() error {
 	if c == nil || c.store == nil {
-		return
+		return nil
 	}
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), sessionStoreTimeout)
 	defer cancel()
-	_ = c.store.KV().Delete(ctx, sessionStoreKey)
+	if err := c.store.KV().Delete(ctx, sessionStoreKey); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.sessions = map[string]sessionRecord{}
+	c.setups = map[string]pendingSetup{}
+	c.mu.Unlock()
+	return nil
 }

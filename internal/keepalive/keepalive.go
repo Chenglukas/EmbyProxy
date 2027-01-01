@@ -91,6 +91,10 @@ type Runner struct {
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
+
+	lifecycleMu  sync.Mutex
+	lifecycleCtx context.Context
+	wg           sync.WaitGroup
 }
 
 // New builds a runner bound to store. log may be nil.
@@ -115,8 +119,23 @@ func NewWithIdentity(store *storage.Store, log *logging.Logger, ids *identity.Ma
 
 // Start runs the scheduler loop: one tick every 30 seconds until ctx is done.
 func (r *Runner) Start(ctx context.Context) {
+	r.lifecycleMu.Lock()
+	r.lifecycleCtx = ctx
+	r.lifecycleMu.Unlock()
+	if r.store != nil {
+		resetCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		reset, err := r.store.ResetStaleKeepaliveRuleStates(resetCtx)
+		cancel()
+		if err != nil {
+			r.logf("warn", "重置中断的保号任务状态失败", map[string]any{"event": "keepaliveResetStaleFailed", "error": err.Error()})
+		} else if reset > 0 {
+			r.logf("info", "已重置上次中断的保号任务", map[string]any{"event": "keepaliveResetStale", "count": reset})
+		}
+	}
 	ticker := time.NewTicker(tickInterval)
+	r.wg.Add(1)
 	go func() {
+		defer r.wg.Done()
 		defer ticker.Stop()
 		r.logf("debug", "保号调度已启动", map[string]any{"event": "keepaliveStarted", "tickSeconds": int(tickInterval.Seconds())})
 		for {
@@ -131,6 +150,37 @@ func (r *Runner) Start(ctx context.Context) {
 	}()
 }
 
+// Wait blocks until the scheduler loop and every background rule it started
+// have returned. The lifecycle context cancels them on shutdown.
+func (r *Runner) Wait() {
+	if r == nil {
+		return
+	}
+	r.wg.Wait()
+}
+
+// backgroundContext keeps request values (logging/tracing) but replaces the
+// request's cancellation with the runner's application lifecycle context.
+func (r *Runner) backgroundContext(ctx context.Context) (context.Context, func()) {
+	base := context.Background()
+	r.lifecycleMu.Lock()
+	if r.lifecycleCtx != nil {
+		base = r.lifecycleCtx
+	}
+	r.lifecycleMu.Unlock()
+	if base.Err() != nil {
+		done, cancel := context.WithCancel(context.Background())
+		cancel()
+		return done, func() {}
+	}
+	merged, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(base, cancel)
+	return merged, func() {
+		stop()
+		cancel()
+	}
+}
+
 // Tick performs one scheduling pass over every node and rule.
 func (r *Runner) Tick(ctx context.Context) {
 	if r.store == nil {
@@ -141,24 +191,17 @@ func (r *Runner) Tick(ctx context.Context) {
 		r.logf("error", "读取节点失败", map[string]any{"event": "keepaliveListNodesFailed", "error": err.Error()})
 		return
 	}
-	states, err := r.store.ListKeepaliveRuleStates(ctx)
-	if err != nil {
-		// Without the last-run data every rule would look due, so a failed read
-		// must skip the pass instead of firing every rule at once.
-		r.logf("error", "读取保号状态失败", map[string]any{"event": "keepaliveListStatesFailed", "error": err.Error()})
-		return
-	}
-	now := r.now()
 	for _, node := range nodes {
 		for _, rule := range node.KeepaliveRules {
 			if !rule.Enabled {
 				continue
 			}
-			if !ShouldRun(now, rule, states[StateKey(node.Name, rule.ID)]) {
-				continue
+			// Each rule is re-read and re-checked under its per-rule lock. The
+			// old single pass snapshot could re-run a rule that a concurrent
+			// manual trigger had already completed.
+			if res, ran := r.runIfDue(ctx, node, rule); ran {
+				r.logResult(res)
 			}
-			res := r.runOnce(ctx, node, rule)
-			r.logResult(res)
 		}
 	}
 }
@@ -207,24 +250,19 @@ func (r *Runner) RunNode(ctx context.Context, nodeName string) []RuleResult {
 }
 
 // RunInBackground executes rules without blocking the caller. A "running"
-// state is written immediately so the UI can show progress, and the final state
-// replaces it when the work finishes. ctx values are kept but its cancellation
-// is detached, because the HTTP request that triggered this returns at once.
+// state is written only when a rule actually starts executing (inside runOnce),
+// never for queued rules that have not been reached yet. Request cancellation
+// is detached, but application shutdown cancels the work and Wait tracks it.
 func (r *Runner) RunInBackground(ctx context.Context, node storage.Node, rules []storage.KeepaliveRule) {
-	bg := context.WithoutCancel(ctx)
-	now := r.now().UnixMilli()
-	for _, rule := range rules {
-		if r.store != nil {
-			if err := r.store.SetKeepaliveRuleState(bg, storage.KeepaliveRuleState{
-				Node: node.Name, RuleID: rule.ID, LastRunTS: now,
-				LastStatus: StatusRunning, LastDetail: "执行中",
-			}); err != nil {
-				r.logf("warn", "写入执行中状态失败", map[string]any{"event": "keepaliveStateWriteFailed", "node": node.Name, "ruleId": rule.ID, "error": err.Error()})
-			}
-		}
-	}
+	bg, release := r.backgroundContext(ctx)
+	r.wg.Add(1)
 	go func() {
+		defer r.wg.Done()
+		defer release()
 		for _, rule := range rules {
+			if bg.Err() != nil {
+				return
+			}
 			res := r.runOnce(bg, node, rule)
 			r.logResult(res)
 		}
@@ -385,6 +423,35 @@ func (r *Runner) runOnce(ctx context.Context, node storage.Node, rule storage.Ke
 		}
 	}
 	defer r.unlock(key)
+	return r.runLocked(ctx, node, rule)
+}
+
+// runIfDue is the scheduler path: after taking the per-rule lock it re-reads
+// the persisted state and only executes when the rule is still due.
+func (r *Runner) runIfDue(ctx context.Context, node storage.Node, rule storage.KeepaliveRule) (RuleResult, bool) {
+	key := StateKey(node.Name, rule.ID)
+	if !r.tryLock(key) {
+		return RuleResult{}, false
+	}
+	defer r.unlock(key)
+	if r.store != nil {
+		st, ok, err := r.store.GetKeepaliveRuleState(ctx, node.Name, rule.ID)
+		if err != nil {
+			r.logf("warn", "读取保号规则状态失败", map[string]any{"event": "keepaliveGetStateFailed", "node": node.Name, "ruleId": rule.ID, "error": err.Error()})
+			return RuleResult{}, false
+		}
+		if !ok {
+			st = storage.KeepaliveRuleState{}
+		}
+		if !ShouldRun(r.now(), rule, st) {
+			return RuleResult{}, false
+		}
+	}
+	return r.runLocked(ctx, node, rule), true
+}
+
+// runLocked executes a rule whose per-rule lock is already held.
+func (r *Runner) runLocked(ctx context.Context, node storage.Node, rule storage.KeepaliveRule) (res RuleResult) {
 
 	defer func() {
 		// A single malformed rule must never take down the tick loop.
@@ -399,6 +466,15 @@ func (r *Runner) runOnce(ctx context.Context, node storage.Node, rule storage.Ke
 	}()
 
 	started := r.now().UnixMilli()
+	if r.store != nil {
+		runningCtx := context.WithoutCancel(context.Background())
+		if err := r.store.SetKeepaliveRuleState(runningCtx, storage.KeepaliveRuleState{
+			Node: node.Name, RuleID: rule.ID, LastRunTS: started,
+			LastStatus: StatusRunning, LastDetail: "执行中",
+		}); err != nil {
+			r.logf("warn", "写入执行中状态失败", map[string]any{"event": "keepaliveStateWriteFailed", "node": node.Name, "ruleId": rule.ID, "error": err.Error()})
+		}
+	}
 	status, detail, errText := r.execute(ctx, node, rule)
 	res = RuleResult{Node: node.Name, RuleID: rule.ID, Status: status, Detail: detail, Error: errText, LastRunTS: started}
 	r.persist(res)

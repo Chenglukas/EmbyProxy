@@ -80,6 +80,7 @@ func (r *Runner) CheckAccountWithHeaders(ctx context.Context, node storage.Node,
 		report.Error = loginStep.Detail
 		return report
 	}
+	defer c.LogoutSession(ctx, sess.Token)
 	report.UserID = sess.UserID
 	itemStep, count := r.checkLibrary(ctx, c, sess)
 	report.Steps = append(report.Steps, itemStep)

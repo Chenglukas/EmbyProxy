@@ -250,6 +250,20 @@ func (c *Client) Authenticate(ctx context.Context, user, pass string) (Session, 
 	return sess, code, payload, nil
 }
 
+// LogoutSession best-effort revokes a session token created by Authenticate.
+// Periodic keepalive/report logins otherwise accumulate dead sessions on the
+// upstream server. The caller keeps its own result; logout failures never mask
+// a successful login/playback.
+func (c *Client) LogoutSession(ctx context.Context, token string) {
+	token = strings.TrimSpace(token)
+	if c == nil || token == "" {
+		return
+	}
+	logoutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, _, _ = c.Request(logoutCtx, http.MethodPost, "/Sessions/Logout", nil, token, nil, "")
+}
+
 // UserItemsPath is the user-scoped item listing on a stock Emby.
 func UserItemsPath(userID string) string {
 	if strings.TrimSpace(userID) == "" {

@@ -147,6 +147,8 @@ func (h *Handler) handleMediaProxy(ctx context.Context, r *http.Request, node st
 	}
 	playbackOccurredAt := playbackRequestOccurredAt(r.Context())
 	if r.Method == http.MethodPost && isSessionsPlayingLifecyclePath(parsed.Path) {
+		// Lifecycle state must be durable before the upstream call and before
+		// the response returns: later progress/stop ordering depends on it.
 		h.recordPlaybackState(ctx, storage.PlaybackInput{Node: node, RequestIP: clientIP, Headers: r.Header, IsPlayback: true, Mode: "proxy", RequestURL: r.URL.RequestURI(), Method: r.Method, RequestBody: body, OccurredAt: playbackOccurredAt, PlaybackStateOnly: true})
 	}
 	outboundHeaders := cloneHeader(r.Header)
@@ -231,11 +233,50 @@ func (h *Handler) handleMediaProxy(ctx context.Context, r *http.Request, node st
 			}
 		}
 	}
+	if r.Method == http.MethodPost && isSessionsPlayingLifecyclePath(targetURL.Path) {
+		// Only accepted (not throttle-duplicated) lifecycle requests reach this
+		// point; they invalidate the lists whose contents can change now.
+		h.maybeInvalidateSWRForMutation(r, parsed.Name, targetURL.Path)
+		if !isSessionsPlayingProgressPath(targetURL.Path) {
+			// Playing/Stopped are synchronous, so wait for every already queued
+			// async Progress of this play session before forwarding the
+			// lifecycle event. This prevents a slow progress report from
+			// reaching upstream after the stop and resurrecting the session.
+			deviceID := r.Header.Get("X-Emby-Device-Id")
+			sessionID := targetURL.Query().Get("SessionId")
+			if sessionID == "" {
+				sessionID = targetURL.Query().Get("sessionId")
+			}
+			if key, keyErr := progressThrottleKey(parsed.Name, clientIP, deviceID, sessionID, targetURL, body); keyErr == nil {
+				if waitErr := h.waitProgressSession(ctx, key); waitErr != nil {
+					return nil, waitErr
+				}
+			}
+		}
+	}
+	// Playback progress is best-effort telemetry: accept it immediately and
+	// forward upstream off the client path. Only well-formed reports take this
+	// branch; malformed JSON keeps the synchronous upstream validation path.
+	// The throttle window opens at acceptance, so the player cannot queue an
+	// unbounded number of background forwards for the same play session.
+	if progressKey != "" && r.Method == http.MethodPost && isPlaybackAPI && !isImageAPI {
+		h.progressThrottle.Set(progressKey, 1, time.Duration(h.cfg.Defaults.ProgressThrottleMS)*time.Millisecond)
+		SetAccessLogField(ctx, "progressForward", "async")
+		SetAccessLogField(ctx, accessLogFieldUpstreamPool, upstreamPoolPlaybackAction)
+		capture.SetMeta(r, map[string]any{"mode": "proxy", "node": parsed.Name, "secret": node.Secret, "stage": "progress-async", "targetUrl": targetURL.String(), "outboundHeaders": hClean})
+		h.registerPlayback(r, storage.PlaybackInput{Node: node, RequestIP: clientIP, Headers: r.Header, Status: http.StatusNoContent, IsPlayback: true, Mode: "proxy", Route: "proxy", RequestURL: r.URL.RequestURI(), Method: r.Method, RequestBody: body, OccurredAt: playbackOccurredAt})
+		swrMeta := apiSWRMetaForRequest(r, parsed.Name, targetURL.Path)
+		h.forwardProgressAsync(progressKey, requestID(r, h.log), parsed.Name, targetURL, r.Method, hClean, body, swrMeta)
+		return textResponse(http.StatusNoContent, "", http.Header{"Cache-Control": []string{"no-store"}}), nil
+	}
 	cacheKey := ""
 	var imageCache *imageDiskCache
 	var imageCacheFill *imageCacheFill
 	finishImageCacheFill := func() {}
 	if isImageAPI {
+		if width, _ := imageCacheVariant(targetURL); width > 0 && strings.Contains(normalizedEmbyAPIPath(targetURL.Path), "/images/primary") {
+			h.imageWidth.observe(width)
+		}
 		capture.SetMeta(r, map[string]any{"mode": "proxy", "node": parsed.Name, "secret": node.Secret, "stage": "image-preflight", "targetUrl": targetURL.String()})
 		imageCache = h.ensureImageCache(ctx)
 		cacheKey = imageCacheKeyFor(parsed.Name, targetURL, imageCache != nil && imageCache.opts.UnifyVariants)
@@ -247,8 +288,9 @@ func (h *Handler) handleMediaProxy(ctx context.Context, r *http.Request, node st
 		} else if r.Header.Get("Range") != "" {
 			SetAccessLogField(ctx, "imageCache", "bypass")
 			SetAccessLogField(ctx, "imageCacheReason", "range")
-		} else if cached, ok := imageCache.get(r, cacheKey, reqOrigin, env); ok {
+		} else if cached, ok, meta := imageCache.getWithMeta(r, cacheKey, reqOrigin, env); ok {
 			SetAccessLogField(ctx, "imageCache", "hit")
+			setImageCacheHitFields(ctx, meta)
 			capture.SetMeta(r, map[string]any{"mode": "proxy", "node": parsed.Name, "secret": node.Secret, "stage": "image-cache-hit", "targetUrl": targetURL.String()})
 			return cached, nil
 		} else {
@@ -258,11 +300,13 @@ func (h *Handler) handleMediaProxy(ctx context.Context, r *http.Request, node st
 				capture.SetMeta(r, map[string]any{"mode": "proxy", "node": parsed.Name, "secret": node.Secret, "stage": "image-cache-wait", "targetUrl": targetURL.String()})
 				waitStarted := time.Now()
 				if err := imageCache.waitFill(ctx, fill); err != nil {
+					SetAccessLogField(ctx, "imageCacheWaitFailed", true)
 					capture.SetErrorMeta(r, "image-cache-wait", err, map[string]any{"meta": map[string]any{"targetAttemptMs": time.Since(waitStarted).Milliseconds()}})
 					return nil, err
 				}
-				if cached, ok := imageCache.get(r, cacheKey, reqOrigin, env); ok {
+				if cached, ok, meta := imageCache.getWithMeta(r, cacheKey, reqOrigin, env); ok {
 					SetAccessLogField(ctx, "imageCache", "hit")
+					setImageCacheHitFields(ctx, meta)
 					SetAccessLogField(ctx, "imageCacheCoalesced", true)
 					capture.SetMeta(r, map[string]any{"mode": "proxy", "node": parsed.Name, "secret": node.Secret, "stage": "image-cache-hit", "targetUrl": targetURL.String()})
 					return cached, nil
@@ -305,15 +349,26 @@ func (h *Handler) handleMediaProxy(ctx context.Context, r *http.Request, node st
 	}
 	fetchStarted := time.Now()
 	var res *http.Response
-	if h.hotCache != nil && isStreamingMedia && !isImageAPI && !probeDirectExternalRedirect {
-		res, err = h.fetchHot(ctx, client, r, targetURL, hClean, clientIP)
-	} else {
-		res, err = h.doFetch(ctx, client, targetURL, r.Method, hClean, body)
+	if isStreamingMedia && !isImageAPI && !probeDirectExternalRedirect {
+		if local, ok := h.localStreamProbe(r, targetURL, hClean, clientIP); ok {
+			res = local
+			SetAccessLogField(ctx, "streamProbe", "local")
+		}
 	}
-	if err != nil {
-		finishImageCacheFill()
-		capture.SetErrorMeta(r, stage, err, map[string]any{"meta": map[string]any{"targetAttemptMs": time.Since(fetchStarted).Milliseconds()}})
-		return nil, err
+	if res == nil {
+		if h.hotCache != nil && isStreamingMedia && !isImageAPI && !probeDirectExternalRedirect {
+			res, err = h.fetchHot(ctx, client, r, targetURL, hClean, clientIP)
+		} else {
+			res, err = h.doFetch(ctx, client, targetURL, r.Method, hClean, body)
+		}
+		if err != nil {
+			finishImageCacheFill()
+			capture.SetErrorMeta(r, stage, err, map[string]any{"meta": map[string]any{"targetAttemptMs": time.Since(fetchStarted).Milliseconds()}})
+			return nil, err
+		}
+		if isStreamingMedia && !isImageAPI && !probeDirectExternalRedirect {
+			h.rememberStreamProbe(r, targetURL, hClean, clientIP, res)
+		}
 	}
 	route := ""
 	if isStreamingMedia && !isImageAPI {
@@ -398,6 +453,10 @@ func (h *Handler) handleMediaProxy(ctx context.Context, r *http.Request, node st
 		if imageCache != nil {
 			if imageCache.wrapStore(r, cacheKey, res, headers, finishImageCacheFill) {
 				finishImageCacheFill = func() {}
+			} else if imageCache.storeNegative(r, cacheKey, res, headers) {
+				// Wake coalesced waiters: they re-check the cache and receive the
+				// same negative status without issuing their own upstream fetch.
+				finishImageCacheFill()
 			}
 		}
 		finishImageCacheFill()
@@ -438,6 +497,11 @@ func (h *Handler) handleMediaProxy(ctx context.Context, r *http.Request, node st
 	// Only accepted progress reports establish a window for synthetic success responses.
 	if progressKey != "" && finalRes.StatusCode >= 200 && finalRes.StatusCode < 300 {
 		h.progressThrottle.Set(progressKey, 1, time.Duration(h.cfg.Defaults.ProgressThrottleMS)*time.Millisecond)
+	}
+	if r.Method == http.MethodPost && isSessionsPlayingLifecyclePath(targetURL.Path) && finalRes.StatusCode >= 200 && finalRes.StatusCode < 300 {
+		// The lifecycle change is now applied upstream; invalidate again so a
+		// list fetched while the request was in flight cannot persist stale data.
+		h.maybeInvalidateSWRForMutation(r, parsed.Name, targetURL.Path)
 	}
 	h.registerPlayback(r, storage.PlaybackInput{Node: node, RequestIP: clientIP, Headers: r.Header, Status: finalRes.StatusCode, RespHeader: finalRes.Header, IsPlayback: isPlaybackAPI || isStreamingMedia, Mode: "proxy", Route: route, RequestURL: r.URL.RequestURI(), Method: r.Method, RequestBody: body, OccurredAt: playbackOccurredAt})
 	if isStreamingMedia && !isImageAPI {

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -71,8 +72,18 @@ func (m *Manager) Init(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var saved persisted
-	_, _ = m.store.KV().GetJSON(ctx, identityKey, &saved)
-	m.profiles = normalizeSavedProfiles(saved.Profiles)
+	ok, err := m.store.KV().GetJSON(ctx, identityKey, &saved)
+	if err != nil {
+		return fmt.Errorf("load upstream identity: %w", err)
+	}
+	if !ok {
+		saved = persisted{}
+	}
+	profiles, err := normalizeSavedProfiles(saved.Profiles)
+	if err != nil {
+		return fmt.Errorf("generate upstream identity: %w", err)
+	}
+	m.profiles = profiles
 	m.initialized = true
 	current := m.persistedLocked()
 	if !samePersisted(saved, current) {
@@ -164,7 +175,11 @@ func ProfileKeys() []string {
 }
 
 func normalizeSourceDeviceID(value string) string {
-	return strings.ToLower(strings.TrimSpace(value))
+	value = strings.ToLower(strings.TrimSpace(value))
+	if len(value) > maxSourceDeviceIDLength {
+		return ""
+	}
+	return value
 }
 
 func deviceHash(profile, source string) [sha256.Size]byte {
@@ -225,7 +240,17 @@ func (m *Manager) ensureLocked() {
 	if m.initialized && m.profiles != nil {
 		return
 	}
-	m.profiles = normalizeSavedProfiles(m.profiles)
+	out, err := normalizeSavedProfiles(m.profiles)
+	if err != nil {
+		// Never substitute predictable all-zero identifiers when the entropy
+		// source fails. Leave device IDs empty (token-only requests) until a
+		// later normalization can generate real random IDs.
+		out = map[string]deviceState{}
+		for key := range Profiles {
+			out[key] = deviceState{DeviceName: strings.TrimSpace(m.profiles[key].DeviceName)}
+		}
+	}
+	m.profiles = out
 	m.initialized = true
 }
 
@@ -234,20 +259,27 @@ func (m *Manager) deviceStateLocked(profile string) deviceState {
 	if m.profiles == nil {
 		m.profiles = map[string]deviceState{}
 	}
-	state := normalizeDeviceState(selected, m.profiles[selected.Key])
+	state, err := normalizeDeviceState(selected, m.profiles[selected.Key])
+	if err != nil {
+		return deviceState{DeviceName: strings.TrimSpace(selected.DeviceName)}
+	}
 	m.profiles[selected.Key] = state
 	return state
 }
 
-func normalizeSavedProfiles(saved map[string]deviceState) map[string]deviceState {
+func normalizeSavedProfiles(saved map[string]deviceState) (map[string]deviceState, error) {
 	out := map[string]deviceState{}
 	for key := range Profiles {
-		out[key] = normalizeDeviceState(Profiles[key], saved[key])
+		state, err := normalizeDeviceState(Profiles[key], saved[key])
+		if err != nil {
+			return nil, err
+		}
+		out[key] = state
 	}
-	return out
+	return out, nil
 }
 
-func normalizeDeviceState(profile Profile, saved deviceState) deviceState {
+func normalizeDeviceState(profile Profile, saved deviceState) (deviceState, error) {
 	name := strings.TrimSpace(profile.DeviceName)
 	if name == "" {
 		// A name saved by an earlier release stays in use for every device.
@@ -256,9 +288,13 @@ func normalizeDeviceState(profile Profile, saved deviceState) deviceState {
 	}
 	deviceID := strings.ToLower(strings.TrimSpace(saved.DeviceID))
 	if !validDeviceID(profile, deviceID) {
-		deviceID = randomDeviceID(profile)
+		generated, err := randomDeviceID(profile)
+		if err != nil {
+			return deviceState{}, fmt.Errorf("generate %s device id: %w", profile.Key, err)
+		}
+		deviceID = generated
 	}
-	return deviceState{DeviceName: name, DeviceID: deviceID}
+	return deviceState{DeviceName: name, DeviceID: deviceID}, nil
 }
 
 func samePersisted(a, b persisted) bool {
@@ -292,7 +328,7 @@ func validDeviceID(profile Profile, value string) bool {
 	}
 }
 
-func randomDeviceID(profile Profile) string {
+func randomDeviceID(profile Profile) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(profile.DeviceIDFormat)) {
 	case "uuid":
 		return randomUUID()
@@ -301,15 +337,15 @@ func randomDeviceID(profile Profile) string {
 	}
 }
 
-func randomHex(length int) string {
+func randomHex(length int) (string, error) {
 	if length <= 0 {
 		length = 32
 	}
 	buf := make([]byte, (length+1)/2)
 	if _, err := rand.Read(buf); err != nil {
-		return strings.Repeat("0", length)
+		return "", err
 	}
-	return hex.EncodeToString(buf)[:length]
+	return hex.EncodeToString(buf)[:length], nil
 }
 
 func isUUID(value string) bool {
@@ -332,12 +368,12 @@ func isUUID(value string) bool {
 	return true
 }
 
-func randomUUID() string {
+func randomUUID() (string, error) {
 	buf := make([]byte, 16)
 	if _, err := rand.Read(buf); err != nil {
-		return "00000000-0000-4000-8000-000000000000"
+		return "", err
 	}
-	return uuidV4(buf)
+	return uuidV4(buf), nil
 }
 
 // uuidV4 formats the first 16 bytes of b as a version 4, variant 1 UUID.

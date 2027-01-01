@@ -97,13 +97,13 @@ EXPOSE 8787
 # 10 秒宽限；compose 的 stop_grace_period 要比它长。
 STOPSIGNAL SIGTERM
 
-# 健康检查打真实路由：GET /admin 不需要鉴权即返回 200（内嵌管理页）。
-# - ADMIN_TOKEN 配置非法时该路由返回 500，心跳判失败 —— 这是刻意的，
+# 健康检查打轻量端点 GET /healthz：不读数据库、不访问上游，健康时 200 + "ok\n"（3 字节）。
+# - ADMIN_TOKEN 配置非法时返回 500，心跳判失败 —— 这是刻意保留的，
 #   进程在跑但部署是坏的，应当显示 unhealthy。
-# - 更轻的替代是 GET /favicon.ico（204，无 body、不碰数据库），需要时改这里。
+# - 不再每 30 秒拉一次 286KB 的 /admin 管理页。
 # - alpine 自带 busybox wget，不需要额外装 curl。
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD wget -q -O /dev/null "http://127.0.0.1:${PORT:-8787}/admin" || exit 1
+  CMD wget -q -O /dev/null "http://127.0.0.1:${PORT:-8787}/healthz" || exit 1
 
 USER 10001:10001
 

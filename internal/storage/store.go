@@ -271,7 +271,10 @@ func (kv *KV) GetJSON(ctx context.Context, key string, dst any) (bool, error) {
 		return ok, err
 	}
 	if err := json.Unmarshal([]byte(value), dst); err != nil {
-		return false, nil
+		// A corrupt persisted value is an error, not "key missing". Callers that
+		// treat both as absent can silently overwrite recoverable state (for
+		// example the upstream device identity) with freshly generated defaults.
+		return false, fmt.Errorf("decode kv %s: %w", key, err)
 	}
 	return true, nil
 }
@@ -389,6 +392,7 @@ func (s *Store) ListNodes(ctx context.Context, uid string) ([]Node, error) {
 	if nodes, ok := s.getListCache(cacheKey); ok {
 		return cloneNodes(nodes), nil
 	}
+	generation := s.nodeCacheGeneration()
 	prefix := "u:" + uid + ":node:"
 	cursor := 0
 	nodes := []Node{}
@@ -416,7 +420,7 @@ func (s *Store) ListNodes(ctx context.Context, uid string) ([]Node, error) {
 		cursor = res.Cursor
 	}
 	SortNodes(nodes)
-	s.setListCache(cacheKey, cloneNodes(nodes), 3*time.Minute)
+	s.setListCacheIfGeneration(cacheKey, cloneNodes(nodes), 3*time.Minute, generation)
 	return nodes, nil
 }
 
@@ -426,14 +430,25 @@ func (s *Store) SaveNode(ctx context.Context, uid string, node Node) error {
 	if err != nil {
 		return err
 	}
-	if err := s.KV().Put(ctx, "u:"+uid+":node:"+node.Name, packed); err != nil {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }()
 	now := time.Now().UnixMilli()
-	if _, err := s.db.ExecContext(ctx, `
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO proxy_kv (k, v, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at
+	`, "u:"+uid+":node:"+node.Name, packed, now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO keepalive_state (node, anchor_ts) VALUES (?, ?)
 		ON CONFLICT(node) DO NOTHING
 	`, uid+":"+node.Name, now); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	s.InvalidateNodeCache(uid, node.Name)
@@ -442,13 +457,66 @@ func (s *Store) SaveNode(ctx context.Context, uid string, node Node) error {
 
 func (s *Store) DeleteNode(ctx context.Context, uid, name string) error {
 	name = strings.ToLower(strings.TrimSpace(name))
-	if err := s.KV().Delete(ctx, "u:"+uid+":node:"+name); err != nil {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM keepalive_state WHERE node = ?`, uid+":"+name); err != nil {
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM proxy_kv WHERE k = ?`, "u:"+uid+":node:"+name); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM keepalive_state WHERE node = ?`, uid+":"+name); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	s.InvalidateNodeCache(uid, name)
+	return nil
+}
+
+// RenameNode atomically moves a node and preserves its keepalive_state. The
+// previous SaveNode+DeleteNode sequence could leave both names behind when the
+// second statement failed, or reset the keepalive anchor/history.
+func (s *Store) RenameNode(ctx context.Context, uid, oldName string, node Node) error {
+	oldName = strings.ToLower(strings.TrimSpace(oldName))
+	node.Name = strings.ToLower(strings.TrimSpace(node.Name))
+	packed, err := PackNode(node)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := time.Now().UnixMilli()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM proxy_kv WHERE k = ?`, "u:"+uid+":node:"+oldName); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO proxy_kv (k, v, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at
+	`, "u:"+uid+":node:"+node.Name, packed, now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM keepalive_state WHERE node = ?`, uid+":"+node.Name); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE keepalive_state SET node = ? WHERE node = ?`, uid+":"+node.Name, uid+":"+oldName); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO keepalive_state (node, anchor_ts) VALUES (?, ?)
+		ON CONFLICT(node) DO NOTHING
+	`, uid+":"+node.Name, now); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.InvalidateNodeCache(uid, oldName)
+	s.InvalidateNodeCache(uid, node.Name)
 	return nil
 }
 
@@ -475,6 +543,7 @@ func (s *Store) GetHostIndex(ctx context.Context, uid string) (map[string]HostMa
 	if hit, ok := s.getHostIndexCache(cacheKey); ok {
 		return cloneHostIndex(hit), nil
 	}
+	generation := s.nodeCacheGeneration()
 	nodes, err := s.ListNodes(ctx, uid)
 	if err != nil {
 		return nil, err
@@ -488,7 +557,7 @@ func (s *Store) GetHostIndex(ctx context.Context, uid string) (map[string]HostMa
 			}
 		}
 	}
-	s.setHostIndexCache(cacheKey, cloneHostIndex(out), 3*time.Minute)
+	s.setHostIndexCacheIfGeneration(cacheKey, cloneHostIndex(out), 3*time.Minute, generation)
 	return out, nil
 }
 
@@ -688,6 +757,16 @@ func (s *Store) setListCache(key string, value []Node, ttl time.Duration) {
 	s.nodeListCache[key] = cacheEntry[[]Node]{value: cloneNodes(value), exp: time.Now().Add(ttl)}
 }
 
+func (s *Store) setListCacheIfGeneration(key string, value []Node, ttl time.Duration, generation uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.nodeCacheGen != generation {
+		return false
+	}
+	s.nodeListCache[key] = cacheEntry[[]Node]{value: cloneNodes(value), exp: time.Now().Add(ttl)}
+	return true
+}
+
 func (s *Store) getHostIndexCache(key string) (map[string]HostMatch, bool) {
 	s.mu.RLock()
 	entry, ok := s.hostIndexCache[key]
@@ -707,6 +786,16 @@ func (s *Store) setHostIndexCache(key string, value map[string]HostMatch, ttl ti
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.hostIndexCache[key] = cacheEntry[map[string]HostMatch]{value: cloneHostIndex(value), exp: time.Now().Add(ttl)}
+}
+
+func (s *Store) setHostIndexCacheIfGeneration(key string, value map[string]HostMatch, ttl time.Duration, generation uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.nodeCacheGen != generation {
+		return false
+	}
+	s.hostIndexCache[key] = cacheEntry[map[string]HostMatch]{value: cloneHostIndex(value), exp: time.Now().Add(ttl)}
+	return true
 }
 
 func cloneNodes(nodes []Node) []Node {
