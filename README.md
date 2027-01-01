@@ -406,7 +406,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 | `PROXY_HOT_CACHE_MB` | 自动 | 播放热点数据容量（MiB）。自动取内存预算的 1/64，向下取整，最高 64；探测失败或不足 1 MiB 时关闭。手动设 `0` 关闭，`1` 至 `256` 指定容量 |
 | `PROXY_TTL_MAP_CAP` | 低档 20000 / 常规 100000 | TTL 缓存条目上限 |
 | `PROXY_UPSTREAM_IDLE_SEC` | `30` | 上游多少秒不吐字节就断开（夹在 5..600）。跳片后靠它回收连接 |
-| `PROXY_UPSTREAM_WARM_INTERVAL_SEC` | `30` | 上游连接预热探测间隔（秒）；`0` 关闭，小于 5 按 5 处理。每轮对每个节点当前生效的上游目标发一次 `GET /System/Ping`，覆盖 API/播放动作/播放流三套连接池，详见下文「连接预热」 |
+| `PROXY_UPSTREAM_WARM_INTERVAL_SEC` | `20` | 上游连接预热探测间隔（秒）；默认取上游空闲超时的 2/3（空闲 30 秒时 20 秒，最高 30 秒），`0` 关闭，显式设置小于 5 按 5 处理。每轮对每个节点当前生效的上游目标发一次 `GET /System/Ping`，覆盖 API/播放动作/播放流三套连接池，详见下文「连接预热」 |
 | `PROXY_API_SWR_FRESH_SEC` | `30` | `Latest/Resume/NextUp/Episodes/Seasons` 及 `Items` 列表 GET 的新鲜期（秒），夹在 5..3600；`0` 关闭 SWR。按认证请求头隔离用户，单条上限 2MiB、最多 256 条 / 32MiB |
 | `PROXY_API_SWR_STALE_SEC` | `300` | 超过新鲜期后仍先回旧数据的窗口（秒，最大 6 小时，小于新鲜期时自动对齐）；命中陈旧数据时后台单飞刷新，刷新失败继续回旧值 |
 | `PROXY_IMAGE_PREFETCH_WIDTH` | 自动 | 列表预取海报请求的 `maxWidth`（夹在 160..2160）。不设时按近期客户端 `Primary` 图片的请求宽度做 EWMA，自动选 320 / 480 / 720；冷启动默认 720 |
@@ -417,10 +417,10 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 
 远程上游的连接池冷时，起播要先付一次完整的 TCP + TLS 握手（实测某上游约 290ms）。二创版内置了低频保活探测：
 
-- 启动后立即探一轮，之后每 `PROXY_UPSTREAM_WARM_INTERVAL_SEC` 秒（默认 30）一轮；
+- 启动后立即探一轮，之后每 `PROXY_UPSTREAM_WARM_INTERVAL_SEC` 秒一轮；默认取上游空闲读超时的 2/3（空闲超时 30 秒时为 20 秒，最高 30 秒），必须严格早于空闲超时，否则连接在两次探测之间已被回收；
 - 每个已配置节点只探**当前生效的那条上游线路**，故障切换后自动改探新线路；
 - 每轮对 `http.Transport` 的三套池各发一次匿名 `GET /System/Ping`：`standard`（API/图片）、`playbackAction`（播放进度上报）、`playbackStream`（媒体流）。三个客户端共享各自池的同一 `Transport`，响应体读尽后关闭，连接回到空闲池，下一次真实请求直接复用已握手的连接；
-- 探测是尽力而为的旁路：不跟随重定向、不改健康/封禁状态、不影响路由；失败只记一条 `event=upstreamWarmFailed` 的 warn，下一轮再试。成功细节在 debug 日志的 `event=upstreamWarmed`；
+- 探测是尽力而为的旁路：不跟随重定向、不改健康/封禁状态、不影响路由；探测复用的旧连接若已失效，会等 50ms 后换新连接重试一次，成功细节在 debug 日志的 `event=upstreamWarmed`（带 `attempts`）；两次都失败才记一条 `event=upstreamWarmFailed` 的 warn，下一轮再试；
 - 间隔必须小于传输层 `IdleConnTimeout`（90s）和上游自己的空闲超时，否则连接在两次探测之间仍会被关掉。设为 `0` 可完全关闭；
 - 代价是每个节点最多多出三条空闲连接（每个池一条），都是极小的 `Ping` 请求，不会走账号鉴权，也不消耗播放流量。
 

@@ -16,14 +16,20 @@ import (
 )
 
 const (
-	// upstreamWarmIntervalDefault is deliberately low frequency: one tiny
-	// request per transport per node every 30s. It sits well under the
-	// transport's 90s IdleConnTimeout (and typical upstream keepalive
-	// timeouts), so the same connection is reused instead of timing out of
-	// the pool and paying a fresh TCP + TLS handshake on the next playback.
+	// upstreamWarmIntervalDefault caps the derived default interval. The
+	// effective default is two thirds of proxyConnIdleTimeout (20s when the
+	// upstream idle deadline is the usual 30s): one tiny request per transport
+	// per node, comfortably before the idle read deadline tears the connection
+	// down. A probe interval equal to that deadline raced the HTTP/2 read
+	// loop's timeout, so every tick reused a dying connection and failed.
 	upstreamWarmIntervalDefault = 30 * time.Second
 	upstreamWarmIntervalMin     = 5 * time.Second
 	upstreamWarmIntervalMax     = 24 * time.Hour
+	// A stale keep-alive connection can fail the first probe; one retry on a
+	// fresh connection is enough to warm the pool without turning a failed
+	// upstream into a tight retry loop.
+	upstreamWarmMaxAttempts = 2
+	upstreamWarmRetryDelay  = 50 * time.Millisecond
 	// upstreamWarmPath is Emby's anonymous, tiny liveness endpoint. Any 1xx-5xx
 	// response proves the socket and TLS session completed; the status code is
 	// only logged, never used to change routing state.
@@ -36,17 +42,40 @@ const (
 	upstreamWarmTimeout   = 8 * time.Second
 )
 
+// defaultUpstreamWarmInterval keeps the default probe strictly inside the
+// upstream idle timeout. With the stock 30s idle deadline this is 20s; a
+// shorter configured idle deadline scales the default down with it. The
+// configured ceiling remains 30s so large-memory defaults do not get chattier
+// just because their idle deadline is longer.
+func defaultUpstreamWarmInterval() time.Duration {
+	idle := proxyConnIdleTimeout
+	if idle <= 0 {
+		idle = 30 * time.Second
+	}
+	interval := idle * 2 / 3
+	if interval < time.Second {
+		interval = time.Second
+	}
+	if interval > upstreamWarmIntervalDefault {
+		interval = upstreamWarmIntervalDefault
+	}
+	return interval
+}
+
 // upstreamWarmInterval reads PROXY_UPSTREAM_WARM_INTERVAL_SEC: empty or
-// invalid means the 30s default, 0 disables the warmer, anything below 5s is
-// raised to 5s. Values above 24h are capped.
+// invalid means defaultUpstreamWarmInterval(), 0 disables the warmer, anything
+// below 5s is raised to 5s. Values above 24h are capped. An explicit interval
+// should stay below the upstream idle deadline; if it does not, the probe's
+// one fresh-connection retry still warms the pool but each tick pays a new
+// connection setup.
 func upstreamWarmInterval() time.Duration {
 	raw := strings.TrimSpace(os.Getenv("PROXY_UPSTREAM_WARM_INTERVAL_SEC"))
 	if raw == "" {
-		return upstreamWarmIntervalDefault
+		return defaultUpstreamWarmInterval()
 	}
 	secs, err := strconv.Atoi(raw)
 	if err != nil || secs < 0 {
-		return upstreamWarmIntervalDefault
+		return defaultUpstreamWarmInterval()
 	}
 	if secs == 0 {
 		return 0
@@ -204,57 +233,85 @@ func (h *Handler) probeUpstream(ctx context.Context, probe upstreamWarmClient, n
 	if ctx.Err() != nil {
 		return
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, upstreamWarmTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		h.log.Warn("proxy", "upstream connection warm failed", map[string]any{
-			"event":  "upstreamWarmFailed",
-			"node":   nodeName,
-			"target": logging.FormatTarget(target),
-			"pool":   probe.name,
-			"error":  err.Error(),
-		})
-		return
-	}
-	req.Header.Set("User-Agent", upstream.DefaultUserAgent)
-	req.Header.Set("Accept", "*/*")
-	started := time.Now()
-	resp, err := probe.client.Do(req)
-	if err != nil {
-		if ctx.Err() == nil {
+	var firstErr, lastErr error
+	for attempt := 1; attempt <= upstreamWarmMaxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, upstreamWarmTimeout)
+		req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			cancel()
 			h.log.Warn("proxy", "upstream connection warm failed", map[string]any{
-				"event":   "upstreamWarmFailed",
-				"node":    nodeName,
-				"target":  logging.FormatTarget(target),
-				"pool":    probe.name,
-				"elapsed": time.Since(started).Milliseconds(),
-				"error":   err.Error(),
+				"event":  "upstreamWarmFailed",
+				"node":   nodeName,
+				"target": logging.FormatTarget(target),
+				"pool":   probe.name,
+				"error":  err.Error(),
 			})
+			return
 		}
+		req.Header.Set("User-Agent", upstream.DefaultUserAgent)
+		req.Header.Set("Accept", "*/*")
+		started := time.Now()
+		resp, err := probe.client.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			// Read to EOF before closing: that is what returns the connection to
+			// the idle pool. Closing early makes net/http tear the socket down.
+			_, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, upstreamWarmBodyLimit))
+			closeErr := resp.Body.Close()
+			elapsed := time.Since(started).Milliseconds()
+			cancel()
+			if drainErr == nil && closeErr == nil {
+				h.log.Debug("proxy", "upstream connection warmed", map[string]any{
+					"event":    "upstreamWarmed",
+					"node":     nodeName,
+					"target":   logging.FormatTarget(target),
+					"pool":     probe.name,
+					"status":   resp.StatusCode,
+					"elapsed":  elapsed,
+					"attempts": attempt,
+				})
+				return
+			}
+			if drainErr != nil {
+				lastErr = drainErr
+			} else {
+				lastErr = closeErr
+			}
+			if firstErr == nil {
+				firstErr = lastErr
+			}
+		}
+		if attempt < upstreamWarmMaxAttempts {
+			timer := time.NewTimer(upstreamWarmRetryDelay)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			}
+		}
+	}
+	if ctx.Err() != nil || lastErr == nil {
 		return
 	}
-	// Read to EOF before closing: that is what returns the connection to the
-	// idle pool. Closing early makes net/http tear the socket down instead.
-	_, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, upstreamWarmBodyLimit))
-	closeErr := resp.Body.Close()
 	fields := map[string]any{
-		"event":   "upstreamWarmed",
-		"node":    nodeName,
-		"target":  logging.FormatTarget(target),
-		"pool":    probe.name,
-		"status":  resp.StatusCode,
-		"elapsed": time.Since(started).Milliseconds(),
+		"event":    "upstreamWarmFailed",
+		"node":     nodeName,
+		"target":   logging.FormatTarget(target),
+		"pool":     probe.name,
+		"attempts": upstreamWarmMaxAttempts,
+		"error":    lastErr.Error(),
 	}
-	if drainErr != nil || closeErr != nil {
-		if drainErr != nil {
-			fields["drainError"] = drainErr.Error()
-		}
-		if closeErr != nil {
-			fields["closeError"] = closeErr.Error()
-		}
-		h.log.Debug("proxy", "upstream connection warm response incomplete", fields)
-		return
+	if firstErr != nil && firstErr.Error() != lastErr.Error() {
+		fields["firstError"] = firstErr.Error()
 	}
-	h.log.Debug("proxy", "upstream connection warmed", fields)
+	h.log.Warn("proxy", "upstream connection warm failed", fields)
 }

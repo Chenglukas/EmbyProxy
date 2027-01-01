@@ -22,12 +22,12 @@ func TestUpstreamWarmInterval(t *testing.T) {
 		raw  string
 		want time.Duration
 	}{
-		{raw: "", want: 30 * time.Second},
+		{raw: "", want: 20 * time.Second},
 		{raw: "0", want: 0},
 		{raw: "45", want: 45 * time.Second},
 		{raw: "1", want: 5 * time.Second},
-		{raw: "-3", want: 30 * time.Second},
-		{raw: "abc", want: 30 * time.Second},
+		{raw: "-3", want: 20 * time.Second},
+		{raw: "abc", want: 20 * time.Second},
 		{raw: "9999999", want: 24 * time.Hour},
 	}
 	for _, tt := range tests {
@@ -37,6 +37,85 @@ func TestUpstreamWarmInterval(t *testing.T) {
 				t.Fatalf("upstreamWarmInterval() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestUpstreamWarmIntervalFollowsShorterIdleDeadline(t *testing.T) {
+	old := proxyConnIdleTimeout
+	t.Cleanup(func() { proxyConnIdleTimeout = old })
+	t.Setenv("PROXY_UPSTREAM_WARM_INTERVAL_SEC", "")
+
+	proxyConnIdleTimeout = 9 * time.Second
+	if got, want := upstreamWarmInterval(), 6*time.Second; got != want {
+		t.Fatalf("upstreamWarmInterval() with 9s idle deadline = %v, want %v", got, want)
+	}
+	// A long idle deadline must not make the derived default chattier than the
+	// 30s cap.
+	proxyConnIdleTimeout = 120 * time.Second
+	if got, want := upstreamWarmInterval(), 30*time.Second; got != want {
+		t.Fatalf("upstreamWarmInterval() with 120s idle deadline = %v, want %v", got, want)
+	}
+}
+
+// Regression: the probe interval used to equal the idle read deadline. On an
+// HTTP/2 upstream the transport's read loop then hit i/o timeout just before
+// every tick; the probe reused the dying connection, failed, and never warmed
+// a replacement. After the connection expires a sweep must retry on a fresh
+// connection and leave three warm connections (one per proxy pool) behind.
+func TestUpstreamWarmerRecoversAfterIdleConnectionsExpire(t *testing.T) {
+	oldIdle := proxyConnIdleTimeout
+	proxyConnIdleTimeout = 120 * time.Millisecond
+	t.Cleanup(func() { proxyConnIdleTimeout = oldIdle })
+
+	var requests atomic.Int32
+	var newConns atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write([]byte("Emby Server"))
+	}))
+	srv.EnableHTTP2 = true
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	store, err := storage.New(filepath.Join(t.TempDir(), "proxy.db"))
+	if err != nil {
+		t.Fatalf("storage.New() error = %v", err)
+	}
+	defer store.Close()
+	if err := store.SaveNode(context.Background(), "admin", storage.Node{Name: "uhdnow", Target: srv.URL}); err != nil {
+		t.Fatalf("SaveNode() error = %v", err)
+	}
+	h := New(config.Config{}, store, nil, logging.New("silent", false))
+	for _, client := range []*http.Client{h.noRedirectClient, h.playbackActionClient, h.playbackStreamClient} {
+		tr, ok := client.Transport.(*http.Transport)
+		if !ok {
+			t.Fatal("proxy transport is not *http.Transport")
+		}
+		tr.TLSClientConfig.InsecureSkipVerify = true // httptest certificate is self-signed
+	}
+
+	h.warmUpstreamConnections(context.Background())
+	if got := requests.Load(); got != 3 {
+		t.Fatalf("first sweep requests = %d, want 3", got)
+	}
+	if got := newConns.Load(); got != 3 {
+		t.Fatalf("first sweep new connections = %d, want 3", got)
+	}
+
+	// Let the per-read idle deadline expire on the idle HTTP/2 connections.
+	time.Sleep(4 * proxyConnIdleTimeout)
+
+	h.warmUpstreamConnections(context.Background())
+	if got := requests.Load(); got != 6 {
+		t.Fatalf("sweep after idle expiry requests = %d, want 6 (stale connections must be retried on fresh ones)", got)
+	}
+	if got := newConns.Load(); got != 6 {
+		t.Fatalf("connections after idle expiry = %d, want 6 (three expired + three fresh warm connections)", got)
 	}
 }
 

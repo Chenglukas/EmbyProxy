@@ -374,12 +374,31 @@ func dialWithIdleTimeout(dialer *net.Dialer, timeout time.Duration) func(context
 		if err != nil {
 			return nil, err
 		}
-		nettune.TuneTCP(conn, nettune.BufferSize())
-		if os.Getenv("PROXY_NO_IDLE_DEADLINE") != "" {
-			return conn, nil
-		}
-		return &idleTimeoutConn{Conn: conn, timeout: timeout}, nil
+		return wrapUpstreamConn(conn, timeout), nil
 	}
+}
+
+// tuneUpstreamTCP is a variable only so tests can observe that both upstream
+// dial paths pass every connection through the same tuning step.
+var tuneUpstreamTCP = nettune.TuneTCP
+
+// wrapUpstreamConn applies the shared upstream socket policy: enlarge the TCP
+// buffers to the value the memory budget and kernel accept, then (unless
+// explicitly disabled) put the per-read idle deadline around it.
+//
+// Both dialWithIdleTimeout and dialPublicOnlyWithIdleTimeout must finish here.
+// Raw-direct cloud links bypass the normal dialer and previously returned here
+// untuned, leaving that playback path at the OS default socket buffers while
+// every other upstream connection got the bandwidth-delay-product sizing.
+func wrapUpstreamConn(conn net.Conn, timeout time.Duration) net.Conn {
+	if conn == nil {
+		return nil
+	}
+	tuneUpstreamTCP(conn, nettune.BufferSize())
+	if os.Getenv("PROXY_NO_IDLE_DEADLINE") != "" {
+		return conn
+	}
+	return &idleTimeoutConn{Conn: conn, timeout: timeout}
 }
 
 type idleTimeoutConn struct {
@@ -411,7 +430,7 @@ func dialPublicOnlyWithIdleTimeout(dialer *net.Dialer, timeout time.Duration) fu
 		for _, ip := range ips {
 			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 			if err == nil {
-				return &idleTimeoutConn{Conn: conn, timeout: timeout}, nil
+				return wrapUpstreamConn(conn, timeout), nil
 			}
 			lastErr = err
 		}
