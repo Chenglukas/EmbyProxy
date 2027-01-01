@@ -55,8 +55,17 @@ jobs:
         run: go build ./...
 
       - name: test
-        run: go test ./... -count=1 -timeout 15m
-
+        shell: bash
+        run: |
+          set +e
+          LOG="${RUNNER_TEMP:-/tmp}/test.log"
+          go test ./... -count=1 -timeout 15m > "$LOG" 2>&1
+          code=$?
+          cat "$LOG"
+          if [ $code -ne 0 ]; then
+            tail -n 120 "$LOG" | sed 's/%/%25/g' | awk '{print "::error title=ci-test-failure::" $0}'
+          fi
+          exit $code
       # The zero-copy pump is opt-in, so the default run skips it entirely.
       - name: test (zero-copy pump enabled)
         if: matrix.goos == 'linux'
